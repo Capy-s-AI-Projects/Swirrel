@@ -82,18 +82,10 @@ impl Gpu {
     }
 
     pub fn module(&self, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
-        let d = wgpu::ShaderModuleDescriptor {
+        self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(parts.join("\n").into()),
-        };
-        // EXPERIMENT: SWIRREL_CHECKS = all (default) | loops | none
-        let mut c = wgpu::ShaderRuntimeChecks::checked();
-        match std::env::var("SWIRREL_CHECKS").as_deref() {
-            Ok("loops") => c.force_loop_bounding = false,
-            Ok("none") => c = wgpu::ShaderRuntimeChecks::unchecked(),
-            _ => {}
-        }
-        unsafe { self.device.create_shader_module_trusted(d, c) }
+        })
     }
 
     pub fn kernel(&self, module: &wgpu::ShaderModule, entry: &str) -> Kernel {

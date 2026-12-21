@@ -158,9 +158,9 @@ impl Runner {
         let frame_dt = 1.0 / scene.fps;
         let start = self.frame as f32 * frame_dt;
         let (cells_per_step, cap) = match (&self.sim, exact) {
-            (Simulation::Gas(_), false) => (5.0, 3),
+            (Simulation::Gas(_), false) => (8.0, 2),
             (Simulation::Gas(_), true) => (4.0, 8),
-            (Simulation::Liquid(_), false) => (3.0, 4),
+            (Simulation::Liquid(_), false) => (4.0, 3),
             (Simulation::Liquid(_), true) => (2.5, 10),
         };
         // Emitters can add speed the last reading has not seen.

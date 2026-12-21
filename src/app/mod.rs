@@ -118,6 +118,7 @@ struct App {
     export: Export,
     leaving: Option<Leaving>,
     quitting: bool,
+    title: String,
     toast: Option<(String, Instant)>,
 }
 
@@ -190,6 +191,7 @@ impl App {
             export: Export::Closed,
             leaving: None,
             quitting: false,
+            title: String::new(),
             toast: None,
         };
         if let Some(f) = file {
@@ -577,14 +579,20 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(r) = &self.runner {
                     let d = r.sim.dims();
+                    let mut full = false;
                     let mut text = format!("{} × {} × {}", d[0], d[1], d[2]);
-                    if matches!(r.sim, Simulation::Liquid(_)) {
+                    if let Simulation::Liquid(l) = &r.sim {
                         text += &format!("   {:.0}k particles", r.stats.count as f32 / 1000.0);
+                        full = r.stats.count >= l.capacity;
                     }
                     if self.playing {
                         text += &format!("   {:.0} fps", self.speed);
                     }
                     ui.label(RichText::new(text).small().color(theme::MUTED)).on_hover_text(&self.gpu.name);
+                    if full {
+                        ui.label(RichText::new("Particle limit reached").small().color(theme::WARN))
+                            .on_hover_text("No more liquid can appear. Raise Particle limit on the Liquid node, or lower Resolution");
+                    }
                 }
             });
         });
@@ -846,8 +854,9 @@ impl eframe::App for App {
         self.unsaved_window(&ctx);
         self.track_edits(&ctx);
         let title = format!("{} - Swirrel", self.name());
-        if ctx.input(|i| i.viewport().title.as_deref() != Some(&title)) {
-            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        if self.title != title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
         }
     }
 

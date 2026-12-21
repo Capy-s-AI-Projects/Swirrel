@@ -24,6 +24,7 @@ struct Counter { made: atomic<i32>, free: atomic<i32>, max: i32, detail: u32 }
 @group(0) @binding(16) var<storage, read_write> args: array<u32, 4>;
 @group(0) @binding(17) var field_in: texture_3d<f32>;
 @group(0) @binding(18) var out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(19) var near: texture_3d<f32>;
 
 const PER_CELL: u32 = 8u;
 const FIXED: f32 = 1048576.0;
@@ -301,13 +302,15 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let calm = exp(-S.params[0].z * S.dt);
     var v = mix(pic, p.vel + change, S.params[0].y * 0.97 * calm);
-    c = c * calm;
 
     let limit = MAX_CELLS_PER_STEP * S.h / S.dt;
     v = clamp(v, vec3(-limit), vec3(limit));
     let k = S.dt / S.h;
-    let mid = clamp(p.pos + 0.5 * k * clamp(pic, vec3(-limit), vec3(limit)), vec3(0.0), vec3<f32>(S.dims));
-    var x = p.pos + k * clamp(grid_velocity(mid), vec3(-limit), vec3(limit));
+    // Midpoint step, with the velocity halfway along estimated from the gradient just gathered.
+    let bend = 0.5 * k * vec3(dot(c[0], pic), dot(c[1], pic), dot(c[2], pic));
+    let most = 0.5 * length(pic);
+    let course = pic + bend * min(1.0, most / max(length(bend), 1e-6));
+    var x = p.pos + k * clamp(course, vec3(-limit), vec3(limit));
 
     if (S.collider_count > 0u) {
         let w = to_world(x);
@@ -320,6 +323,7 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
             v -= n * min(dot(v - hit, n), 0.0);
         }
     }
+    c = c * calm;
     let bit = wall_bit(vec3<i32>(floor(x)));
     if (bit < 6u && ((S.open_walls >> bit) & 1u) == 1u) {
         particles[id.x].alive = 0.0;
@@ -376,6 +380,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(4, 4, 4)
 fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (textureLoad(near, id / (TILE * counter.detail), 0).w == 0.0) { textureStore(out, id, vec4(0.0)); return; }
     let n = vec3<f32>(S.dims * counter.detail);
     if (any(vec3<f32>(id) >= n)) { return; }
     // Eight linear taps at half-cell offsets make a 3^3 binomial filter.
@@ -389,6 +394,7 @@ fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
 // Velocity was weighted by fill for smoothing. Undo that.
 @compute @workgroup_size(4, 4, 4)
 fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (textureLoad(near, id / (TILE * counter.detail), 0).w == 0.0) { textureStore(out, id, vec4(0.0)); return; }
     let s = textureLoad(field_in, id, 0);
     textureStore(out, id, vec4(s.xyz / max(s.w, 0.01), s.w));
 }

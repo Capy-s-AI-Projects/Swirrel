@@ -95,16 +95,18 @@ impl Gas {
             let (va, vb) = (&vel[i], &vel[1 - i]);
             let (sa, sb) = (&scal[i], &scal[1 - i]);
             Binds {
-                curl: k.curl.bind(gpu, &[u(), clamped(), (5, va.res()), (10, tmp.res())]),
+                curl: k.curl.bind(gpu, &[u(), clamped(), (5, va.res()), (9, occ[1].res()), (10, tmp.res())]),
                 forces: k.forces.bind(gpu, &[
                     u(), noise(), wrap(), clamped(), mesh(), (5, va.res()), (6, sa.res()), (7, tmp.res()),
-                    (8, solid.res()), (10, vb.res()), cell(),
+                    (8, solid.res()), (9, occ[1].res()), (10, vb.res()), cell(),
                 ]),
                 divergence: k.divergence.bind(gpu, &[u(), (5, vb.res()), (6, sa.res()), rhs(), cell()]),
                 project: k.project.bind(gpu, &[u(), (5, vb.res()), (10, va.res()), press(), cell()]),
                 move_velocity: k.move_velocity.bind(gpu, &[u(), clamped(), (5, va.res()), (10, tmp.res())]),
                 fix_velocity: k.fix_velocity
-                    .bind(gpu, &[u(), clamped(), (5, va.res()), (7, tmp.res()), (10, vb.res())]),
+                    .bind(gpu, &[
+                        u(), clamped(), (5, va.res()), (7, tmp.res()), (9, occ[1].res()), (10, vb.res()),
+                    ]),
                 move_scalars: k.move_scalars.bind(gpu, &[
                     u(), clamped(), (5, va.res()), (6, sa.res()), (9, occ[1].res()), (10, tmp.res()),
                 ]),

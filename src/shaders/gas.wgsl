@@ -16,7 +16,7 @@
 const TILE: u32 = 8u;
 const EMPTY: f32 = 1e-3;
 // Tiles are dilated by one, so nothing may cross more than a tile per step.
-const MAX_CELLS_PER_STEP: f32 = 7.0;
+const MAX_CELLS_PER_STEP: f32 = 12.0;
 
 fn at(c: vec3<u32>) -> u32 { return c.x + S.dims.x * (c.y + S.dims.y * c.z); }
 fn axis(a: i32) -> vec3<f32> { return vec3(f32(a == 0), f32(a == 1), f32(a == 2)); }
@@ -63,6 +63,7 @@ fn solids(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(4, 4, 4)
 fn curl(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id >= S.dims)) { return; }
+    if (!active_tile(id)) { textureStore(out, id, vec4(0.0)); return; }
     let x = vec3<f32>(id) + 0.5;
     let dx = velocity(x + vec3(1.0, 0.0, 0.0)) - velocity(x - vec3(1.0, 0.0, 0.0));
     let dy = velocity(x + vec3(0.0, 1.0, 0.0)) - velocity(x - vec3(0.0, 1.0, 0.0));
@@ -95,6 +96,8 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
     var v = textureLoad(vel_in, c, 0).xyz;
     let s = 0.5 * (scalar_or_zero(c) + scalar_or_zero(c - vec3(0, 0, 1)));
     v.z += S.dt * (S.params[0].x * s.y - S.params[0].y * s.x);
+    // Fine swirls only matter where there is something to see.
+    let swirls = S.params[0].z > 0.0 && active_tile(id);
     for (var a = 0; a < 3; a++) {
         let e = vec3<i32>(axis(a));
         let lo = c - e;
@@ -102,7 +105,7 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
         if (solid_at(c)) { v[a] = textureLoad(solid_in, c, 0)[a]; continue; }
         if (solid_at(lo)) { v[a] = textureLoad(solid_in, lo, 0)[a]; continue; }
         let x = vec3<f32>(id) + 0.5 - 0.5 * axis(a);
-        if (S.params[0].z > 0.0) { v[a] += S.dt * confinement(x)[a]; }
+        if (swirls) { v[a] += S.dt * confinement(x)[a]; }
         let world = to_world(x);
         if (S.force_count > 0u) { v[a] += S.dt * forces_at(world, velocity(x))[a]; }
         for (var i = 0u; i < S.emitter_count; i++) {
@@ -169,7 +172,7 @@ fn fix_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
     let top = vec3<i32>(S.dims);
     let old = textureLoad(vel_in, id, 0).xyz;
     var v = textureLoad(tmp_in, id, 0).xyz;
-    if (S.params[0].w > 0.0) {
+    if (S.params[0].w > 0.0 && active_tile(id)) {
         for (var a = 0; a < 3; a++) {
             let x = vec3<f32>(id) + 0.5 - 0.5 * axis(a);
             let there = textureSampleLevel(tmp_in, clamped, (trace(x, -1.0) + 0.5 * axis(a)) / n, 0.0)[a];
@@ -187,7 +190,7 @@ fn fix_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out, id, vec4(clamp(v, vec3(-limit), vec3(limit)), 0.0));
 }
 
-fn active_tile(id: vec3<u32>) -> bool { return textureLoad(occ_in, id / TILE, 0).w > EMPTY; }
+fn active_tile(id: vec3<u32>) -> bool { return textureLoad(occ_in, min(id, S.dims - 1u) / TILE, 0).w > EMPTY; }
 
 fn scalars(x: vec3<f32>) -> vec4<f32> {
     // Nothing flows in through an open wall.

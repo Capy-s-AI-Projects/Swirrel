@@ -27,11 +27,12 @@ pub struct Liquid {
     after_solve: Vec<Stage>,
     gather: Stage,
     emit: Vec<Stage>,
+    prepare: Stage,
     splat: Stage,
     resolve: Stage,
     blur: [Stage; 2],
     finish: Stage,
-    tail: Vec<Stage>,
+    tiles: Vec<Stage>,
     fresh: bool,
 }
 
@@ -102,10 +103,14 @@ impl Liquid {
             _ => unreachable!(),
         };
         let stage = |entry: &str, used: &[u32], textures: Option<(&Volume, &Volume)>, size: Size| {
+            let smooths = matches!(entry, "blur" | "finish");
             let kernel = gpu.kernel(&m, entry);
             let mut e: Vec<_> = used.iter().map(|&b| (b, resource(b))).collect();
             if let Some((from, to)) = textures {
                 e.extend([(17, from.res()), (18, to.res())]);
+            }
+            if smooths {
+                e.push((19, occ[1].res()));
             }
             let bind = kernel.bind(gpu, &e);
             Stage { kernel, bind, size }
@@ -130,8 +135,8 @@ impl Liquid {
             emit: vec![
                 stage("bin", &[0, 5, 6, 8], None, Size::Particles),
                 stage("emit", &[0, 3, 4, 5, 6, 7, 8], None, on(dims)),
-                stage("prepare", &[6, 15, 16], None, Size::Groups([1; 3])),
             ],
+            prepare: stage("prepare", &[6, 15, 16], None, Size::Groups([1; 3])),
             splat: stage("splat", &[0, 5, 6, 9], None, Size::Particles),
             resolve: {
                 let kernel = gpu.kernel(&m, "resolve");
@@ -144,8 +149,8 @@ impl Liquid {
                 stage("blur", &[0, 3, 6], Some((&f[0], &f[1])), on(fine)),
                 stage("blur", &[0, 3, 6], Some((&f[1], &f[0])), on(fine)),
             ],
-            finish: stage("finish", &[], Some((&f[1], &f[0])), on(fine)),
-            tail: vec![
+            finish: stage("finish", &[6], Some((&f[1], &f[0])), on(fine)),
+            tiles: vec![
                 stage("tiles", &[6], Some((&f[0], &occ[0])), Size::Groups(tile_dims)),
                 stage("dilate", &[0], Some((&occ[0], &occ[1])), on(tile_dims)),
             ],
@@ -190,8 +195,11 @@ impl Liquid {
         let mut enc = gpu.encoder();
         enc.clear_buffer(&self.stats, 0, None);
         enc.clear_buffer(&self.count, 0, None);
-        self.run(&mut enc, &self.emit);
-        enc.clear_buffer(&self.count, 0, None);
+        if scene.emitters.iter().any(|e| e.on) {
+            self.run(&mut enc, &self.emit);
+            enc.clear_buffer(&self.count, 0, None);
+        }
+        self.run(&mut enc, one(&self.prepare));
         gpu.lap(&mut enc, "emit");
         enc.clear_buffer(&self.acc, 0, Some(cells(self.dims.map(|n| n + 1)) * 24));
         self.run(&mut enc, one(&self.scatter));
@@ -219,13 +227,14 @@ impl Liquid {
         self.run(&mut enc, one(&self.splat));
         gpu.lap(&mut enc, "surface splat");
         self.run(&mut enc, one(&self.resolve));
+        // Marked with a margin before smoothing, so smoothing can skip everything empty.
+        self.run(&mut enc, &self.tiles);
         gpu.lap(&mut enc, "surface resolve");
         // Ends in the second texture, whatever the smoothing.
         for i in 0..self.params.smoothing.clamp(1, 8) * 2 - 1 {
             self.run(&mut enc, one(&self.blur[i as usize % 2]));
         }
         self.run(&mut enc, one(&self.finish));
-        self.run(&mut enc, &self.tail);
         gpu.lap(&mut enc, "surface smooth");
         gpu.submit(enc);
     }
