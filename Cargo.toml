@@ -30,7 +30,7 @@ rfd = "0.18"
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
-glam = { version = "0.34.4", features = ["bytemuck"] }
+glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
 
 [profile.dev]
 opt-level = 1
@@ -38,3 +38,10 @@ opt-level = 1
 opt-level = 3
 [profile.release]
 lto = "thin"
+
+# Release speed with fast rebuilds, for day-to-day work.
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 64

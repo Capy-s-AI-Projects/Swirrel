@@ -1,1 +1,328 @@
+pub mod gas;
+pub mod liquid;
 pub mod pressure;
+
+use crate::gpu::{Dims, Gpu, RGBA16F, Volume};
+use crate::mesh::{FIELD, MAX_MESHES, MeshField};
+use crate::scene::{Fluid, Scene};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Textures and samplers every solver and the renderer share.
+pub struct Shared {
+    pub noise: Volume,
+    pub wrap: wgpu::Sampler,
+    pub clamped: wgpu::Sampler,
+    pub meshes: Volume,
+    loaded: Vec<Arc<MeshField>>,
+}
+
+impl Shared {
+    pub fn new(gpu: &Gpu) -> Self {
+        let sampler = |mode| {
+            gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: mode,
+                address_mode_v: mode,
+                address_mode_w: mode,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        };
+        let n = NOISE as u32;
+        let noise = gpu.volume_with("noise", [n; 3], RGBA16F, wgpu::TextureUsages::empty());
+        upload(gpu, &noise, &curl_noise());
+        let f = FIELD as u32;
+        let meshes = gpu.volume_with(
+            "meshes",
+            [f, f, f * MAX_MESHES as u32],
+            RGBA16F,
+            wgpu::TextureUsages::empty(),
+        );
+        Self {
+            noise,
+            wrap: sampler(wgpu::AddressMode::Repeat),
+            clamped: sampler(wgpu::AddressMode::ClampToEdge),
+            meshes,
+            loaded: vec![],
+        }
+    }
+
+    /// Uploads any mesh the scene uses that is not already in the atlas.
+    pub fn sync_meshes(&mut self, gpu: &Gpu, scene: &Scene) {
+        let want = crate::scene::mesh_slots(scene);
+        if want.is_empty() || want == self.loaded {
+            return;
+        }
+        let mut data = Vec::with_capacity(FIELD.pow(3) * MAX_MESHES);
+        for m in &want {
+            data.extend(m.sdf.iter().map(|&d| [d, 0.0, 0.0, 0.0]));
+        }
+        data.resize(FIELD.pow(3) * MAX_MESHES, [1.0, 0.0, 0.0, 0.0]);
+        upload(gpu, &self.meshes, &data);
+        self.loaded = want;
+    }
+}
+
+/// What the solver reported about its latest step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Fastest velocity component, m/s.
+    pub speed: f32,
+    /// Particles for liquid, busy 8^3 tiles for gas.
+    pub count: u32,
+}
+
+/// Everything that decides buffer sizes: fluid type, grid, walls and particle limit.
+type BuildKey = (std::mem::Discriminant<Fluid>, Dims, u32, u32);
+
+pub enum Simulation {
+    Gas(Box<gas::Gas>),
+    Liquid(Box<liquid::Liquid>),
+}
+
+/// Runs whichever solver the scene asks for and keeps its clock.
+pub struct Runner {
+    pub shared: Shared,
+    pub sim: Simulation,
+    pub frame: u32,
+    pub stats: Stats,
+    pub substeps: u32,
+    built_for: BuildKey,
+    step: u32,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    buffer: wgpu::Buffer,
+    ready: Arc<std::sync::atomic::AtomicU8>,
+}
+
+fn build_key(s: &Scene) -> BuildKey {
+    let particles = if let Fluid::Liquid(l) = &s.fluid { l.max_particles } else { 0 };
+    (std::mem::discriminant(&s.fluid), s.domain.dims(), s.domain.open_walls, particles)
+}
+
+fn build(gpu: &Gpu, shared: &Shared, scene: &Scene) -> Simulation {
+    match &scene.fluid {
+        Fluid::Gas(_) => Simulation::Gas(Box::new(gas::Gas::new(gpu, shared, scene))),
+        Fluid::Liquid(l) => Simulation::Liquid(Box::new(liquid::Liquid::new(gpu, shared, scene, *l))),
+    }
+}
+
+impl Runner {
+    pub fn new(gpu: &Gpu, scene: &Scene) -> Self {
+        let shared = Shared::new(gpu);
+        let sim = build(gpu, &shared, scene);
+        Self {
+            sim, shared, frame: 0, stats: Stats::default(), substeps: 1, built_for: build_key(scene),
+            step: 0, pending: None,
+        }
+    }
+
+    /// Whether this scene needs different buffers from the ones allocated.
+    pub fn needs_rebuild(&self, scene: &Scene) -> bool {
+        self.built_for != build_key(scene)
+    }
+
+    /// Back to frame 0, reallocating if the scene's grid or fluid changed.
+    pub fn reset(&mut self, gpu: &Gpu, scene: &Scene) {
+        if self.needs_rebuild(scene) {
+            self.sim = build(gpu, &self.shared, scene);
+            self.built_for = build_key(scene);
+        } else {
+            match &mut self.sim {
+                Simulation::Gas(g) => g.reset(gpu),
+                Simulation::Liquid(l) => l.reset(gpu),
+            }
+        }
+        self.frame = 0;
+        self.step = 0;
+        self.stats = Stats::default();
+        self.pending = None;
+    }
+
+    /// Advances one frame. `exact` waits for the solver's own speed reading, so bakes are
+    /// repeatable; otherwise the reading arrives a frame late and nothing stalls.
+    pub fn advance(&mut self, gpu: &Gpu, scene: &Scene, exact: bool) -> anyhow::Result<()> {
+        self.shared.sync_meshes(gpu, scene);
+        let frame_dt = 1.0 / scene.fps;
+        let start = self.frame as f32 * frame_dt;
+        let (cells_per_step, cap) = match (&self.sim, exact) {
+            (Simulation::Gas(_), false) => (5.0, 3),
+            (Simulation::Gas(_), true) => (4.0, 8),
+            (Simulation::Liquid(_), false) => (3.0, 4),
+            (Simulation::Liquid(_), true) => (2.5, 10),
+        };
+        // Emitters can add speed the last reading has not seen.
+        let push = scene.emitters.iter().filter(|e| e.on).map(|e| (e.vel + e.shape.vel).abs().max_element());
+        let speed = push.fold(self.stats.speed, f32::max);
+        let n = (speed * frame_dt / scene.domain.voxel() / cells_per_step).ceil().clamp(1.0, cap as f32) as u32;
+        self.substeps = n;
+        let dt = frame_dt / n as f32;
+        for i in 0..n {
+            let t = start + i as f32 * dt;
+            match (&mut self.sim, &scene.fluid) {
+                (Simulation::Gas(g), Fluid::Gas(p)) => g.step(gpu, scene, p.quality, dt, t),
+                (Simulation::Liquid(l), Fluid::Liquid(_)) => l.step(gpu, scene, dt, t, self.step),
+                _ => anyhow::bail!("the scene changed fluid type without a reset"),
+            }
+            self.step += 1;
+        }
+        if let Simulation::Liquid(l) = &self.sim {
+            l.build_surface(gpu);
+        }
+        self.frame += 1;
+        self.read_stats(gpu, exact)
+    }
+
+    fn read_stats(&mut self, gpu: &Gpu, exact: bool) -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let src = match &self.sim {
+            Simulation::Gas(g) => g.stats(),
+            Simulation::Liquid(l) => l.stats(),
+        };
+        let decode = |v: &[u32]| Stats { speed: v[0] as f32 / 1000.0, count: v[1] };
+        if exact {
+            self.stats = decode(&gpu.read_buffer::<u32>(src)?);
+            return Ok(());
+        }
+        gpu.device.poll(wgpu::PollType::Poll)?;
+        if let Some(p) = &self.pending {
+            match p.ready.load(Ordering::Acquire) {
+                0 => return Ok(()),
+                1 => {
+                    if let Ok(view) = p.buffer.get_mapped_range(..) {
+                        self.stats = decode(&bytemuck::pod_collect_to_vec::<u8, u32>(&view));
+                    }
+                }
+                _ => {}
+            }
+            self.pending = None;
+        }
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stats readback"),
+            size: src.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.encoder();
+        enc.copy_buffer_to_buffer(src, 0, &buffer, 0, src.size());
+        gpu.submit(enc);
+        let ready = Arc::new(AtomicU8::new(0));
+        let flag = ready.clone();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| flag.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
+        self.pending = Some(Pending { buffer, ready });
+        Ok(())
+    }
+}
+
+impl Simulation {
+    pub fn dims(&self) -> Dims {
+        match self {
+            Self::Gas(g) => g.dims,
+            Self::Liquid(l) => l.dims,
+        }
+    }
+
+    pub fn uniform(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Gas(g) => &g.uniform,
+            Self::Liquid(l) => &l.uniform,
+        }
+    }
+
+    /// The volume the renderer draws.
+    pub fn field(&self) -> &Volume {
+        match self {
+            Self::Gas(g) => g.scalars(),
+            Self::Liquid(l) => l.field(),
+        }
+    }
+
+    pub fn occupancy(&self) -> &Volume {
+        match self {
+            Self::Gas(g) => g.occupancy(),
+            Self::Liquid(l) => l.occupancy(),
+        }
+    }
+}
+
+fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]]) {
+    let half: Vec<[half::f16; 4]> = data.par_iter().map(|p| p.map(half::f16::from_f32)).collect();
+    let size = v.texture.size();
+    gpu.queue.write_texture(
+        v.texture.as_image_copy(),
+        bytemuck::cast_slice(&half),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * 8),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+}
+
+const NOISE: usize = 64;
+const LATTICE: usize = 8;
+
+/// Tiling curl noise (divergence-free, unit RMS) with a plain noise channel in w.
+fn curl_noise() -> Vec<[f32; 4]> {
+    let mut seed = 0x5317_1e1du32;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let lattice: Vec<[f32; 4]> = (0..LATTICE.pow(3)).map(|_| std::array::from_fn(|_| rand())).collect();
+    // Cubic B-spline: smooth enough that its curl is smooth too.
+    let spline = |t: f32| {
+        let u = 1.0 - t;
+        [u * u * u, 3.0 * t * t * t - 6.0 * t * t + 4.0, 3.0 * u * u * u - 6.0 * u * u + 4.0, t * t * t]
+            .map(|w| w / 6.0)
+    };
+    let step = NOISE / LATTICE;
+    let index = |i: usize| (i % NOISE, i / NOISE % NOISE, i / NOISE / NOISE);
+    let potential: Vec<[f32; 4]> = (0..NOISE.pow(3))
+        .into_par_iter()
+        .map(|i| {
+            let (x, y, z) = index(i);
+            let w = [x, y, z].map(|c| spline((c % step) as f32 / step as f32));
+            let mut out = [0.0; 4];
+            for k in 0..64 {
+                let (a, b, c) = (k % 4, k / 4 % 4, k / 16);
+                let l = |v: usize, o: usize| (v / step + o + LATTICE - 1) % LATTICE;
+                let g = lattice[l(x, a) + LATTICE * (l(y, b) + LATTICE * l(z, c))];
+                let f = w[0][a] * w[1][b] * w[2][c];
+                (0..4).for_each(|j| out[j] += f * g[j]);
+            }
+            out
+        })
+        .collect();
+    let at = |x: usize, y: usize, z: usize| potential[x % NOISE + NOISE * (y % NOISE + NOISE * (z % NOISE))];
+    let mut out: Vec<[f32; 4]> = (0..NOISE.pow(3))
+        .into_par_iter()
+        .map(|i| {
+            let (x, y, z) = index(i);
+            let m = NOISE - 1;
+            let d = |a: [f32; 4], b: [f32; 4], j: usize| a[j] - b[j];
+            let (xp, xm) = (at(x + 1, y, z), at(x + m, y, z));
+            let (yp, ym) = (at(x, y + 1, z), at(x, y + m, z));
+            let (zp, zm) = (at(x, y, z + 1), at(x, y, z + m));
+            [
+                d(yp, ym, 2) - d(zp, zm, 1),
+                d(zp, zm, 0) - d(xp, xm, 2),
+                d(xp, xm, 1) - d(yp, ym, 0),
+                potential[i][3],
+            ]
+        })
+        .collect();
+    let n = out.len() as f32;
+    let rms = (out.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sum::<f32>() / n).sqrt();
+    let sd = (out.iter().map(|v| v[3] * v[3]).sum::<f32>() / n).sqrt();
+    for v in &mut out {
+        *v = [v[0] / rms, v[1] / rms, v[2] / rms, v[3] / sd * 0.35];
+    }
+    out
+}

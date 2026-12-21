@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: Apple Silicon (Metal)
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Which GPU
+        run: |
+          uname -m
+          target/release/swirrel info
+      - name: Tests
+        run: cargo test --release --locked -- --nocapture --test-threads 1
+      - name: Speed
+        run: target/release/swirrel bench
+      - name: Render the presets
+        run: |
+          mkdir -p renders
+          for p in campfire explosion smoke-column flamethrower fire-tornado dam-break fountain pour; do
+            target/release/swirrel render $p --frame 40 --size 960x720 -o renders/$p.png
+          done
+      - name: Bake
+        run: target/release/swirrel bake campfire --frames 20 -o bake
+      - name: Package Swirrel.app
+        run: packaging/bundle_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Swirrel-mac-arm64
+          path: dist/*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renders-metal
+          path: renders
+
+  linux:
+    name: Linux (software Vulkan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libxkbcommon-dev python3-openvdb
+      - name: Lint
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --release --locked
+      - name: VDB files match the reference library
+        run: |
+          cargo run --release --locked --example vdb_sample -- sample.vdb
+          /usr/bin/python3 tools/check_vdb.py sample.vdb

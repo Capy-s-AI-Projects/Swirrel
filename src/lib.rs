@@ -1,2 +1,10 @@
+pub mod cli;
+pub mod export;
 pub mod gpu;
+pub mod graph;
+pub mod mesh;
+pub mod presets;
+pub mod project;
+pub mod render;
+pub mod scene;
 pub mod sim;

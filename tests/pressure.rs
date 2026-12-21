@@ -22,8 +22,8 @@ impl Case {
     }
 
     fn kind(&self, c: [i32; 3]) -> u32 {
-        for a in 0..3 {
-            let bit = if c[a] < 0 { a * 2 } else if c[a] >= self.dims[a] as i32 { a * 2 + 1 } else { continue };
+        for (a, (&x, &n)) in c.iter().zip(&self.dims).enumerate() {
+            let bit = if x < 0 { a * 2 } else if x >= n as i32 { a * 2 + 1 } else { continue };
             return if self.open >> bit & 1 == 1 { 2 } else { 1 };
         }
         self.cell[self.idx(c)]
