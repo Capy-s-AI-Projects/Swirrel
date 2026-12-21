@@ -137,8 +137,8 @@ impl Quality {
         } else {
             (self.slow, self.smooth) = (self.slow.saturating_sub(1), self.smooth + 1);
         }
-        if self.slow > 8 && self.scale > 0.4 {
-            self.scale = (self.scale - 0.15).max(0.4);
+        if self.slow > 8 && self.scale > 0.5 {
+            self.scale = (self.scale - 0.15).max(0.5);
             self.slow = 0;
             // Each time sharpening proves too much, wait longer before trying again.
             self.patience = (self.patience * 2).min(3600);
@@ -398,12 +398,12 @@ impl App {
             }
         };
         let edited = self.scene.as_ref() != Some(&scene);
-        let dragging = ctx.input(|i| i.pointer.any_down());
+        let dragging = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
         let mut single = false;
 
         let stale = self.runner.as_ref().is_none_or(|r| r.needs_rebuild(&scene));
         if stale && dragging && self.runner.is_some() {
-            // Wait for the drag to end before rebuilding the grid. The old one stays on screen.
+            // Wait for the drag or typing to end before rebuilding the grid. The old one stays on screen.
             return;
         }
         // A grid that failed to build is not retried until something changes.
@@ -870,7 +870,8 @@ fn dialog(ctx: &egui::Context) -> Frame {
 }
 
 fn note(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, color: Color32) {
-    let galley = ui.painter().layout(text.into(), egui::FontId::proportional(13.0), color, 420.0);
+    let text = text.chars().take(1).flat_map(char::to_uppercase).chain(text.chars().skip(1)).collect::<String>();
+    let galley = ui.painter().layout(text, egui::FontId::proportional(13.0), color, 420.0);
     let r = align.anchor_size(at, galley.size()).expand2(vec2(12.0, 8.0));
     ui.painter().rect_filled(r, 8.0, theme::PANEL.gamma_multiply(0.95));
     ui.painter().galley(r.min + vec2(12.0, 8.0), galley, color);
