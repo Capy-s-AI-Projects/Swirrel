@@ -161,20 +161,37 @@ impl Gas {
             if has_solids || self.had_solids != Some(false) {
                 self.mg.update_cells(&mut p);
             }
+        }
+        gpu.lap(&mut enc, "objects");
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
             k.curl.run(&mut p, &b.curl, cells);
             k.forces.run(&mut p, &b.forces, faces);
             k.divergence.run(&mut p, &b.divergence, cells);
+        }
+        gpu.lap(&mut enc, "forces");
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
             // The first solve has no previous pressure to start from.
             self.mg.solve(&mut p, quality + self.fresh as u32);
             k.project.run(&mut p, &b.project, faces);
+        }
+        gpu.lap(&mut enc, "pressure");
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
             k.move_velocity.run(&mut p, &b.move_velocity, faces);
             k.fix_velocity.run(&mut p, &b.fix_velocity, faces);
+        }
+        gpu.lap(&mut enc, "move velocity");
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
             k.move_scalars.run(&mut p, &b.move_scalars, cells);
             k.fix_scalars.run(&mut p, &b.fix_scalars, cells);
             let tiles = self.dims.map(|n| n / 8);
             k.tiles.run(&mut p, &b.tiles, tiles);
             k.dilate.run(&mut p, &b.dilate, groups(tiles, G));
         }
+        gpu.lap(&mut enc, "move smoke");
         gpu.submit(enc);
         self.had_solids = Some(has_solids);
         self.fresh = false;

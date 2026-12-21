@@ -142,7 +142,9 @@ fn write_grid(out: &mut Out, g: &Grid) -> [usize; 3] {
 
     let n = g.dims.map(|d| d.div_ceil(8));
     // Offsets inside each node also run z fastest, so sorted keys give OpenVDB's order.
-    let leaves: Vec<(([usize; 3], usize, usize), Leaf)> = (0..n[0] * n[1] * n[2])
+    // Position in the tree: root key, then offsets in the upper and lower nodes.
+    type Place = ([usize; 3], usize, usize);
+    let leaves: Vec<(Place, Leaf)> = (0..n[0] * n[1] * n[2])
         .into_par_iter()
         .filter_map(|i| {
             let c = [i % n[0], i / n[0] % n[1], i / n[0] / n[1]];

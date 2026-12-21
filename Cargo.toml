@@ -16,7 +16,7 @@ name = "swirrel"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "persistence"] }
 wgpu = "30.0.2"
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

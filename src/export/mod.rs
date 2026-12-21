@@ -79,7 +79,7 @@ impl Bake {
             }
         });
         Ok(Self {
-            runner: Runner::new(gpu, &first),
+            runner: Runner::new(gpu, &first)?,
             dir,
             done: 0,
             total: project.frames,

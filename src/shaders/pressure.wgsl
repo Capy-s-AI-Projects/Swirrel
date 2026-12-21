@@ -1,8 +1,9 @@
 // Geometric multigrid for  sum_faces w (p_i - p_j) + d p_i = b_i.
 //
 // Each cell packs its three lower-face weights and its Dirichlet weight (faces touching air or an
-// open wall, stored * 42/255 so whole counts survive the 8 bits exactly) into one u32. Coarse weights are face averages of fine ones, so solids and
-// the liquid surface keep their effect on every level.
+// open wall, stored * 42/255 so whole counts survive the 8 bits exactly) into one u32. Coarse
+// weights are face averages of fine ones, so solids and the liquid surface keep their effect on
+// every level.
 
 struct Level { dims: vec3<u32>, open_walls: u32, coarse: vec3<u32>, air_gain: f32 }
 
@@ -42,6 +43,8 @@ fn smooth_colour(id: vec3<u32>, colour: u32) {
     let c = vec3(id.x * 2u + ((id.y + id.z + colour) & 1u), id.y, id.z);
     if (any(c >= L.dims)) { return; }
     let i = at(c);
+    // Air and solid cells: nothing flows and nothing is asked of them.
+    if (w[i] == 0u && b[i] == 0.0) { return; }
     let r = row(c, i);
     if (r.diag > 0.01) { p[i] = (b[i] + r.sum) / r.diag; } else { p[i] = 0.0; }
 }
@@ -54,6 +57,7 @@ fn smooth_black(@builtin(global_invocation_id) id: vec3<u32>) { smooth_colour(id
 fn residual(c: vec3<u32>) -> f32 {
     if (any(c >= L.dims)) { return 0.0; }
     let i = at(c);
+    if (w[i] == 0u && b[i] == 0.0) { return 0.0; }
     let r = row(c, i);
     if (r.diag <= 0.01) { return 0.0; }
     return b[i] + r.sum - r.diag * p[i];

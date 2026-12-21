@@ -184,7 +184,7 @@ fn fountain(b: &mut Build) {
     let jet = node!(b, 0, Cylinder, pos: [0.0, 0.0, 0.3], radius: 0.07, height: 0.12);
     let still = node!(b, 1, LiquidSource);
     let tap = node!(b, 1, LiquidSource, flow: true, velocity: [0.0, 0.0, 4.4]);
-    let sim = node!(b, 2, Liquid, size: [1.6, 1.6, 1.6]);
+    let sim = node!(b, 2, Liquid, size: [1.6, 1.6, 1.6], resolution: 96.0);
     let look = node!(b, 3, LiquidLook, color: [0.5, 0.82, 0.92]);
     let out = node!(b, 4, Output, sun: 4.0, ambient: 1.0);
     b.link(pool, still, "shape");
@@ -199,7 +199,7 @@ fn pour(b: &mut Build) {
     let tap = node!(b, 1, Sphere, pos: [0.0, 0.0, 1.25], radius: 0.09);
     let ball = node!(b, 1, Sphere, pos: [0.0, 0.0, 0.5], radius: 0.28);
     let flow = node!(b, 2, LiquidSource, flow: true, velocity: [0.0, 0.0, -1.5]);
-    let sim = node!(b, 3, Liquid, size: [1.4, 1.4, 1.4], splash: 0.6);
+    let sim = node!(b, 3, Liquid, size: [1.4, 1.4, 1.4], resolution: 96.0, splash: 0.6);
     let look = node!(b, 4, LiquidLook, color: [0.95, 0.62, 0.2], clarity: 0.6, ior: 1.45);
     let out = node!(b, 5, Output, sun: 4.0, ambient: 1.0);
     b.drive(sway, tap, "pos.x");

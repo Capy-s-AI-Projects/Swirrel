@@ -31,7 +31,7 @@ impl Run {
         let gpu = Gpu::headless().unwrap();
         let mut meshes = MeshCache::default();
         let s = p.graph.evaluate(0.0, p.fps, &mut meshes).unwrap().0;
-        Self { r: Runner::new(&gpu, &s), gpu, p, meshes }
+        Self { r: Runner::new(&gpu, &s).unwrap(), gpu, p, meshes }
     }
 
     fn to(&mut self, frame: u32) -> Vec<[f16; 4]> {
@@ -135,7 +135,7 @@ fn reset_repeats_the_same_run() {
         let mut run = Run::new(preset(name, 32.0));
         let a = run.to(12);
         let s = run.p.graph.evaluate(0.0, 30.0, &mut run.meshes).unwrap().0;
-        run.r.reset(&run.gpu, &s);
+        run.r.reset(&run.gpu, &s).unwrap();
         let b = run.to(12);
         let diff = (0..4).map(|c| (total(&a, c) - total(&b, c)).abs() / total(&a, c).abs().max(1.0)).fold(0.0, f64::max);
         println!("{name} differs by {diff:.2e}");

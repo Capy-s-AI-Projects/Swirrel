@@ -1,7 +1,9 @@
 //! Thin layer over wgpu: one context, compute kernels with inferred layouts, and readback.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::Pod;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 pub const RGBA16F: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -11,6 +13,14 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub name: String,
+    /// When set, `lap` times each stage. Slow, so only for `bench --stages`.
+    pub laps: Option<Arc<Mutex<Laps>>>,
+}
+
+/// Seconds spent per stage.
+pub struct Laps {
+    last: Instant,
+    pub total: Vec<(&'static str, f64)>,
 }
 
 pub struct Kernel {
@@ -40,7 +50,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
 
 impl Gpu {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, info: &wgpu::AdapterInfo) -> Self {
-        Self { device, queue, name: format!("{} ({:?})", info.name, info.backend) }
+        Self { device, queue, name: format!("{} ({:?})", info.name, info.backend), laps: None }
     }
 
     /// Opens a GPU with no window, for the command line and tests.
@@ -55,11 +65,35 @@ impl Gpu {
         Ok(Self::new(device, queue, &adapter.get_info()))
     }
 
+    /// Runs `f`, turning GPU complaints (usually running out of memory) into an error.
+    pub fn checked<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let out = f();
+        let (memory, invalid) = (pollster::block_on(memory.pop()), pollster::block_on(invalid.pop()));
+        if memory.is_some() {
+            bail!("not enough graphics memory. Try a lower resolution");
+        }
+        if let Some(e) = invalid {
+            log::error!("{e}");
+            bail!("the GPU cannot handle a grid this large. Try a lower resolution");
+        }
+        Ok(out)
+    }
+
     pub fn module(&self, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
-        self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let d = wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(parts.join("\n").into()),
-        })
+        };
+        // EXPERIMENT: SWIRREL_CHECKS = all (default) | loops | none
+        let mut c = wgpu::ShaderRuntimeChecks::checked();
+        match std::env::var("SWIRREL_CHECKS").as_deref() {
+            Ok("loops") => c.force_loop_bounding = false,
+            Ok("none") => c = wgpu::ShaderRuntimeChecks::unchecked(),
+            _ => {}
+        }
+        unsafe { self.device.create_shader_module_trusted(d, c) }
     }
 
     pub fn kernel(&self, module: &wgpu::ShaderModule, entry: &str) -> Kernel {
@@ -121,6 +155,25 @@ impl Gpu {
 
     pub fn submit(&self, enc: wgpu::CommandEncoder) {
         self.queue.submit([enc.finish()]);
+    }
+
+    pub fn start_laps(&mut self) {
+        self.wait();
+        self.laps = Some(Arc::new(Mutex::new(Laps { last: Instant::now(), total: vec![] })));
+    }
+
+    /// Marks the end of a stage. Does nothing unless timing was asked for.
+    pub fn lap(&self, enc: &mut wgpu::CommandEncoder, stage: &'static str) {
+        let Some(laps) = &self.laps else { return };
+        self.submit(std::mem::replace(enc, self.encoder()));
+        self.wait();
+        let mut l = laps.lock().unwrap();
+        let took = l.last.elapsed().as_secs_f64();
+        match l.total.iter_mut().find(|t| t.0 == stage) {
+            Some(t) => t.1 += took,
+            None => l.total.push((stage, took)),
+        }
+        l.last = Instant::now();
     }
 
     pub fn wait(&self) {

@@ -22,10 +22,13 @@ pub struct Liquid {
     occ: [Volume; 2],
     mg: Multigrid,
     /// Per-step kernels in order, with how each is dispatched.
+    scatter: Stage,
     before_solve: Vec<Stage>,
     after_solve: Vec<Stage>,
+    gather: Stage,
     emit: Vec<Stage>,
-    surface: Vec<Stage>,
+    splat: Stage,
+    resolve: Stage,
     blur: [Stage; 2],
     finish: Stage,
     tail: Vec<Stage>,
@@ -44,6 +47,8 @@ enum Size {
     Particles,
 }
 
+use std::slice::from_ref as one;
+
 impl Liquid {
     pub fn new(gpu: &Gpu, shared: &Shared, scene: &Scene, params: LiquidParams) -> Self {
         let dims = scene.domain.dims();
@@ -51,7 +56,9 @@ impl Liquid {
         let fine = dims.map(|n| n * DETAIL);
         let tile_dims = dims.map(|n| n / 8);
         let limit = gpu.device.limits().max_storage_buffer_binding_size;
-        let capacity = (params.max_particles as u64).clamp(1024, (limit / PARTICLE_BYTES).min(16_000_000)) as u32;
+        // A completely full grid needs 8 particles a cell, plus some slack for uneven packing.
+        let most = (cells(dims) * 10).min(limit / PARTICLE_BYTES).min(16_000_000);
+        let capacity = (params.max_particles as u64).clamp(1024, most) as u32;
 
         let m = gpu
             .module("liquid", &[include_str!("../shaders/common.wgsl"), include_str!("../shaders/liquid.wgsl")]);
@@ -60,7 +67,7 @@ impl Liquid {
         let counter = gpu.storage("counter", 16);
         let free_list = gpu.storage("free list", capacity as u64 * 4);
         let count = gpu.storage("count", cells(dims) * 4);
-        let acc = gpu.storage("accumulate", (cells(faces) * 24).max(cells(fine) * 16));
+        let acc = gpu.storage("accumulate", (cells(faces) * 24).max(cells(fine) * 4));
         let grid = gpu.storage("grid", cells(faces) * 16);
         let old = gpu.storage("old grid", cells(faces) * 16);
         let stats = gpu.storage("stats", 16);
@@ -107,8 +114,8 @@ impl Liquid {
         let on = |d: Dims| Size::Groups(groups(d, g));
         let f = &field;
         Self {
+            scatter: stage("scatter", &[0, 5, 6, 8, 9], None, Size::Particles),
             before_solve: vec![
-                stage("scatter", &[0, 5, 6, 8, 9], None, Size::Particles),
                 stage("classify", &[0, 3, 4, 8, 14], None, on(dims)),
                 stage("forces", &[0, 1, 2, 3, 4, 9, 10, 11, 14], None, on(faces)),
                 stage("divergence", &[0, 8, 10, 13, 14], None, on(dims)),
@@ -118,20 +125,21 @@ impl Liquid {
                 stage("spread1", &[0, 10], None, on(faces)),
                 stage("spread2", &[0, 10], None, on(faces)),
                 stage("spread3", &[0, 10], None, on(faces)),
-                stage("gather", &[0, 3, 4, 5, 6, 7, 10, 11, 15], None, Size::Particles),
             ],
+            gather: stage("gather", &[0, 3, 4, 5, 6, 7, 10, 11, 15], None, Size::Particles),
             emit: vec![
                 stage("bin", &[0, 5, 6, 8], None, Size::Particles),
                 stage("emit", &[0, 3, 4, 5, 6, 7, 8], None, on(dims)),
                 stage("prepare", &[6, 15, 16], None, Size::Groups([1; 3])),
             ],
-            surface: vec![stage("splat", &[0, 5, 6, 9], None, Size::Particles), {
+            splat: stage("splat", &[0, 5, 6, 9], None, Size::Particles),
+            resolve: {
                 let kernel = gpu.kernel(&m, "resolve");
-                let mut e = [0, 6, 9, 14].map(|b| (b, resource(b))).to_vec();
+                let mut e = [0, 6, 9, 10, 14].map(|b| (b, resource(b))).to_vec();
                 e.push((18, f[0].res()));
                 let bind = kernel.bind(gpu, &e);
                 Stage { kernel, bind, size: on(fine) }
-            }],
+            },
             blur: [
                 stage("blur", &[0, 3, 6], Some((&f[0], &f[1])), on(fine)),
                 stage("blur", &[0, 3, 6], Some((&f[1], &f[0])), on(fine)),
@@ -162,7 +170,8 @@ impl Liquid {
         self.fresh = true;
     }
 
-    fn run(&self, pass: &mut wgpu::ComputePass, stages: &[Stage]) {
+    fn run(&self, enc: &mut wgpu::CommandEncoder, stages: &[Stage]) {
+        let pass = &mut enc.begin_compute_pass(&Default::default());
         for s in stages {
             match s.size {
                 Size::Groups(g) => s.kernel.run(pass, &s.bind, g),
@@ -181,16 +190,24 @@ impl Liquid {
         let mut enc = gpu.encoder();
         enc.clear_buffer(&self.stats, 0, None);
         enc.clear_buffer(&self.count, 0, None);
-        self.run(&mut enc.begin_compute_pass(&Default::default()), &self.emit);
+        self.run(&mut enc, &self.emit);
         enc.clear_buffer(&self.count, 0, None);
-        enc.clear_buffer(&self.acc, 0, None);
+        gpu.lap(&mut enc, "emit");
+        enc.clear_buffer(&self.acc, 0, Some(cells(self.dims.map(|n| n + 1)) * 24));
+        self.run(&mut enc, one(&self.scatter));
+        gpu.lap(&mut enc, "to grid");
+        self.run(&mut enc, &self.before_solve);
+        gpu.lap(&mut enc, "forces");
         {
             let mut p = enc.begin_compute_pass(&Default::default());
-            self.run(&mut p, &self.before_solve);
             self.mg.update_cells(&mut p);
             self.mg.solve(&mut p, self.params.quality + self.fresh as u32);
-            self.run(&mut p, &self.after_solve);
         }
+        gpu.lap(&mut enc, "pressure");
+        self.run(&mut enc, &self.after_solve);
+        gpu.lap(&mut enc, "project");
+        self.run(&mut enc, one(&self.gather));
+        gpu.lap(&mut enc, "to particles");
         gpu.submit(enc);
         self.fresh = false;
     }
@@ -198,17 +215,18 @@ impl Liquid {
     /// Rebuilds the visible surface from the particles. Once per frame is enough.
     pub fn build_surface(&self, gpu: &Gpu) {
         let mut enc = gpu.encoder();
-        enc.clear_buffer(&self.acc, 0, None);
-        {
-            let mut p = enc.begin_compute_pass(&Default::default());
-            self.run(&mut p, &self.surface);
-            // Ends in the second texture, whatever the smoothing.
-            for i in 0..self.params.smoothing.clamp(1, 8) * 2 - 1 {
-                self.run(&mut p, std::slice::from_ref(&self.blur[i as usize % 2]));
-            }
-            self.run(&mut p, std::slice::from_ref(&self.finish));
-            self.run(&mut p, &self.tail);
+        enc.clear_buffer(&self.acc, 0, Some(cells(self.dims.map(|n| n * DETAIL)) * 4));
+        self.run(&mut enc, one(&self.splat));
+        gpu.lap(&mut enc, "surface splat");
+        self.run(&mut enc, one(&self.resolve));
+        gpu.lap(&mut enc, "surface resolve");
+        // Ends in the second texture, whatever the smoothing.
+        for i in 0..self.params.smoothing.clamp(1, 8) * 2 - 1 {
+            self.run(&mut enc, one(&self.blur[i as usize % 2]));
         }
+        self.run(&mut enc, one(&self.finish));
+        self.run(&mut enc, &self.tail);
+        gpu.lap(&mut enc, "surface smooth");
         gpu.submit(enc);
     }
 

@@ -29,7 +29,8 @@ jobs:
       - name: Tests
         run: cargo test --release --locked -- --nocapture --test-threads 1
       - name: Speed
-        run: target/release/swirrel bench
+        run: |
+          for c in all loops none; do echo "== checks: $c"; SWIRREL_CHECKS=$c target/release/swirrel bench --stages; done
       - name: Render the presets
         run: |
           mkdir -p renders

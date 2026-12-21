@@ -335,7 +335,8 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // --- Surface ---
-// Particles are splatted onto a grid `detail` times finer, then smoothed into a fill fraction.
+// Particle mass is splatted onto a grid `detail` times finer, then smoothed into a fill fraction.
+// Velocity comes from the solver's own grid.
 
 @compute @workgroup_size(256)
 fn splat(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -352,10 +353,7 @@ fn splat(@builtin(global_invocation_id) id: vec3<u32>) {
         let c = vec3<u32>(clamp(b + vec3<i32>(o), vec3(0), vec3<i32>(n) - 1));
         let ww = mix(1.0 - f, f, vec3<f32>(o));
         let w = ww.x * ww.y * ww.z * mass;
-        let i = (c.x + n.x * (c.y + n.y * c.z)) * 4u;
-        let v = clamp(p.vel, vec3(-60.0), vec3(60.0)) / 60.0;
-        atomicAdd(&acc[i], i32(w * v.x)); atomicAdd(&acc[i + 1u], i32(w * v.y));
-        atomicAdd(&acc[i + 2u], i32(w * v.z)); atomicAdd(&acc[i + 3u], i32(w));
+        atomicAdd(&acc[c.x + n.x * (c.y + n.y * c.z)], i32(w));
     }
 }
 
@@ -363,18 +361,16 @@ fn splat(@builtin(global_invocation_id) id: vec3<u32>) {
 fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = S.dims * counter.detail;
     if (any(id >= n)) { return; }
-    let i = (id.x + n.x * (id.y + n.y * id.z)) * 4u;
-    let w = f32(atomicLoad(&acc[i + 3u]));
-    var v = vec3(0.0);
-    if (w > 0.0) {
-        v = vec3(f32(atomicLoad(&acc[i])), f32(atomicLoad(&acc[i + 1u])), f32(atomicLoad(&acc[i + 2u]))) / w * 60.0;
-    }
+    let w = f32(atomicLoad(&acc[id.x + n.x * (id.y + n.y * id.z)]));
+    let c = vec3<i32>(id / counter.detail);
+    // Deep inside there are no gaps, only uneven particles. Left alone they would become bubbles.
+    let deep = is_deep(c);
+    if (w == 0.0 && !deep) { textureStore(out, id, vec4(0.0)); return; }
     let share = f32(PER_CELL) / f32(counter.detail * counter.detail * counter.detail);
     // Counting anything over half full as solid liquid keeps thin sheets and hides sampling noise.
     var fill = min(w / (FIXED / 16.0) / share * 1.6, 1.0);
-    // Deep inside there are no gaps, only uneven particles. Left alone they would become bubbles.
-    let c = vec3<i32>(id / counter.detail);
-    if (is_deep(c)) { fill = 1.0; }
+    if (deep) { fill = 1.0; }
+    let v = grid_velocity((vec3<f32>(id) + 0.5) / f32(counter.detail));
     textureStore(out, id, vec4(v * fill, fill));
 }
 

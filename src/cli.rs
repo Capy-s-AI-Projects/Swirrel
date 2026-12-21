@@ -28,6 +28,7 @@ Swirrel: realtime smoke, fire and liquid
       --size <WxH>       Picture size (default 1280x720)
       --resolution <n>   Cells along the longest side
       --no-velocity      Leave velocity out of the bake
+      --stages           Break the benchmark down by stage
 ";
 
 pub enum Outcome {
@@ -44,11 +45,12 @@ struct Args {
     size: [u32; 2],
     resolution: Option<f32>,
     velocity: bool,
+    stages: bool,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut a =
-        Args { words: vec![], out: None, frames: None, frame: 60, size: [1280, 720], resolution: None, velocity: true };
+        Args { words: vec![], out: None, frames: None, frame: 60, size: [1280, 720], resolution: None, velocity: true, stages: false };
     let mut args = args;
     while let Some(w) = args.next() {
         let mut next = || args.next().with_context(|| format!("{w} needs a value"));
@@ -62,6 +64,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args> {
                 let (w, h) = s.split_once('x').context("--size looks like 1280x720")?;
                 a.size = [w.parse()?, h.parse()?];
             }
+            "--stages" => a.stages = true,
             "--no-velocity" => a.velocity = false,
             "-h" | "--help" => a.words = vec!["help".into()],
             // macOS adds this when an app is opened from Finder.
@@ -136,7 +139,7 @@ fn run_to(gpu: &Gpu, p: &Project, frame: u32) -> Result<(Runner, crate::scene::S
     let mut meshes = MeshCache::default();
     let mut eval = |t| p.graph.evaluate(t, p.fps, &mut meshes).map_err(|i| anyhow!(i.text));
     let (mut scene, _) = eval(0.0)?;
-    let mut r = Runner::new(gpu, &scene);
+    let mut r = Runner::new(gpu, &scene)?;
     for f in 0..frame {
         scene = eval(f as f32 / p.fps)?.0;
         r.advance(gpu, &scene, true)?;
@@ -157,12 +160,12 @@ fn render(a: &Args, what: &str) -> Result<()> {
 }
 
 fn bench(a: &Args) -> Result<()> {
-    let gpu = Gpu::headless()?;
+    let mut gpu = Gpu::headless()?;
     println!("{}", gpu.name);
-    println!("{:<14} {:>14} {:>10} {:>10} {:>8}", "", "cells", "sim ms", "draw ms", "fps");
+    println!("{:<14} {:>14} {:>6} {:>10} {:>10} {:>8}", "", "cells", "steps", "sim ms", "draw ms", "fps");
     let names: Vec<String> = match a.words.get(1) {
         Some(n) => vec![n.clone()],
-        None => vec!["Campfire".into(), "Explosion".into(), "Dam Break".into()],
+        None => vec!["Campfire".into(), "Explosion".into(), "Dam Break".into(), "Fountain".into()],
     };
     for n in names {
         let (p, name) = load(&n, a)?;
@@ -171,10 +174,16 @@ fn bench(a: &Args) -> Result<()> {
         let mut view = Renderer::new(&gpu, a.size);
         view.draw(&gpu, &r.shared, &r.sim, &p.camera, &scene.look);
         gpu.wait();
-        let count = 20;
+        // Fewer frames on slow machines, so this always finishes soon.
         let t = Instant::now();
+        r.advance(&gpu, &scene, false)?;
+        gpu.wait();
+        let count = (3.0 / t.elapsed().as_secs_f32()).clamp(3.0, 20.0) as u32;
+        let t = Instant::now();
+        let mut steps = 0;
         for _ in 0..count {
             r.advance(&gpu, &scene, false)?;
+            steps += r.substeps;
         }
         gpu.wait();
         let sim = t.elapsed().as_secs_f32() * 1000.0 / count as f32;
@@ -185,7 +194,20 @@ fn bench(a: &Args) -> Result<()> {
         gpu.wait();
         let draw = t.elapsed().as_secs_f32() * 1000.0 / count as f32;
         let d = r.sim.dims();
-        println!("{name:<14} {:>14} {sim:>10.1} {draw:>10.1} {:>8.0}", format!("{}x{}x{}", d[0], d[1], d[2]), 1000.0 / (sim + draw));
+        println!(
+            "{name:<14} {:>14} {:>6.1} {sim:>10.1} {draw:>10.1} {:>8.0}",
+            format!("{}x{}x{}", d[0], d[1], d[2]), steps as f32 / count as f32, 1000.0 / (sim + draw)
+        );
+        if a.stages {
+            gpu.start_laps();
+            for _ in 0..count {
+                r.advance(&gpu, &scene, false)?;
+            }
+            let laps = gpu.laps.take().unwrap();
+            for (stage, s) in &laps.lock().unwrap().total {
+                println!("    {stage:<18} {:>7.2} ms", s * 1000.0 / count as f64);
+            }
+        }
     }
     Ok(())
 }

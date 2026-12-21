@@ -4,7 +4,7 @@ pub mod pressure;
 
 use crate::gpu::{Dims, Gpu, RGBA16F, Volume};
 use crate::mesh::{FIELD, MAX_MESHES, MeshField};
-use crate::scene::{Fluid, Scene};
+use crate::scene::{Fluid, Scene, SimUniform};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -111,13 +111,13 @@ fn build(gpu: &Gpu, shared: &Shared, scene: &Scene) -> Simulation {
 }
 
 impl Runner {
-    pub fn new(gpu: &Gpu, scene: &Scene) -> Self {
+    pub fn new(gpu: &Gpu, scene: &Scene) -> anyhow::Result<Self> {
         let shared = Shared::new(gpu);
-        let sim = build(gpu, &shared, scene);
-        Self {
+        let sim = gpu.checked(|| build(gpu, &shared, scene))?;
+        Ok(Self {
             sim, shared, frame: 0, stats: Stats::default(), substeps: 1, built_for: build_key(scene),
             step: 0, pending: None,
-        }
+        })
     }
 
     /// Whether this scene needs different buffers from the ones allocated.
@@ -125,10 +125,11 @@ impl Runner {
         self.built_for != build_key(scene)
     }
 
-    /// Back to frame 0, reallocating if the scene's grid or fluid changed.
-    pub fn reset(&mut self, gpu: &Gpu, scene: &Scene) {
+    /// Back to frame 0, reallocating if the scene's grid or fluid changed. On failure the old
+    /// simulation is kept.
+    pub fn reset(&mut self, gpu: &Gpu, scene: &Scene) -> anyhow::Result<()> {
         if self.needs_rebuild(scene) {
-            self.sim = build(gpu, &self.shared, scene);
+            self.sim = gpu.checked(|| build(gpu, &self.shared, scene))?;
             self.built_for = build_key(scene);
         } else {
             match &mut self.sim {
@@ -140,6 +141,14 @@ impl Runner {
         self.step = 0;
         self.stats = Stats::default();
         self.pending = None;
+        Ok(())
+    }
+
+    /// Lets the renderer see moved objects while the simulation itself is paused.
+    pub fn refresh(&mut self, gpu: &Gpu, scene: &Scene) {
+        self.shared.sync_meshes(gpu, scene);
+        let u = SimUniform::new(scene, 1.0 / scene.fps, self.frame as f32 / scene.fps);
+        gpu.queue.write_buffer(self.sim.uniform(), 0, bytemuck::bytes_of(&u));
     }
 
     /// Advances one frame. `exact` waits for the solver's own speed reading, so bakes are
