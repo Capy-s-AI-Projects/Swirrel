@@ -1,0 +1,39 @@
+[package]
+name = "swirrel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Free, node-based realtime fluid simulation for smoke, fire and liquid"
+repository = "https://github.com/Capy-s-AI-Projects/Swirrel"
+publish = false
+
+[lib]
+name = "swirrel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "swirrel"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+wgpu = "30.0.2"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+half = { version = "2", features = ["bytemuck"] }
+rayon = "1"
+png = "0.18"
+pollster = "0.4"
+rfd = "0.18"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+[profile.release]
+lto = "thin"
