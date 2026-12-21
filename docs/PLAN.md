@@ -18,7 +18,7 @@ liquid (LiquiGen's territory) in one small native app, with a one-click route in
 1. The shaders avoid anything Metal lacks: no float atomics, no 64-bit types, core texture formats only.
 2. During development every kernel runs here on llvmpipe (software Vulkan).
 3. Every push runs on GitHub's `macos` arm64 runners, which are real Apple Silicon with a Metal
-   device. CI runs the tests, renders the presets and packages `Swirrel.app`.
+   device. CI runs the tests, renders the presets, packages `Swirrel.app` and opens it.
 4. What CI cannot answer is how it *feels*: frame rate on a real GPU, trackpad gestures, and
    Gatekeeper. That is the hands-on checklist in `docs/TESTING_ON_MAC.md`.
 
@@ -65,5 +65,5 @@ Export bakes `density`, `temperature`, `flame` and `velocity` (gas) or `surface`
 
 ## Not in the first version
 
-Multi-GPU, sparse memory, foam/spray particles, mesh-cache export, notarised builds
+Multi-GPU, sparse memory, foam/spray particles, mesh-cache export, exporting colliders, notarised builds
 (these need a paid Apple Developer account).

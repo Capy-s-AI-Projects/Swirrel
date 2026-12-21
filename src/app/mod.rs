@@ -667,7 +667,7 @@ impl App {
             };
             if let Some(mut error) = end {
                 let summary = format!(
-                    "{} of {} frames, {:.0} MB, {:.0} s",
+                    "{} of {} frames, {:.1} MB, {:.0} s",
                     bake.done, bake.total, bake.bytes as f64 / 1e6, started.elapsed().as_secs_f32()
                 );
                 let (manifest, open) = (bake.manifest(), *open_after && error.is_none());
@@ -684,7 +684,7 @@ impl App {
         let mut start = None;
         let mut find = false;
         let has_blender = self.blender().is_some();
-        let response = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("export")).frame(dialog(ctx)).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Export to Blender");
             ui.add_space(6.0);
@@ -785,7 +785,7 @@ impl App {
     fn unsaved_window(&mut self, ctx: &egui::Context) {
         let Some(to) = self.leaving.clone() else { return };
         let mut choice = None;
-        let r = egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+        let r = egui::Modal::new(egui::Id::unique("unsaved")).frame(dialog(ctx)).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Save your changes?");
             ui.label(RichText::new("They will be lost otherwise.").color(theme::MUTED));
@@ -863,6 +863,10 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
     }
+}
+
+fn dialog(ctx: &egui::Context) -> Frame {
+    Frame::popup(&ctx.global_style()).inner_margin(16.0)
 }
 
 fn note(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, color: Color32) {

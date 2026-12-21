@@ -40,6 +40,14 @@ jobs:
         run: target/release/swirrel bake campfire --frames 20 -o bake
       - name: Package Swirrel.app
         run: packaging/bundle_mac.sh
+      - name: Open the app
+        run: |
+          dist/Swirrel.app/Contents/MacOS/swirrel > app.log 2>&1 &
+          sleep 12
+          kill -0 $! || { echo "the app closed by itself"; cat app.log; exit 1; }
+          screencapture -x renders/window.png || echo "no screen to capture"
+          cat app.log
+          kill $!
       - uses: actions/upload-artifact@v4
         with:
           name: Swirrel-mac-arm64
