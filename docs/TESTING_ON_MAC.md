@@ -1,7 +1,7 @@
 # Testing on a Mac
 
 CI already builds, tests and opens Swirrel on an Apple Silicon machine. This list is what only a
-person at a real Mac can judge. It takes about ten minutes.
+person at a real Mac can judge. It takes about fifteen minutes.
 
 ## Open it
 
@@ -28,9 +28,18 @@ Building it yourself with `cargo run --release` avoids this entirely.
       move and pinch zooms. Do the directions feel right?
 - [ ] **Mouse.** Drag orbits, the wheel zooms at a comfortable speed.
 - [ ] **Editing.** Select a shape and drag its arrows while the fluid plays.
+- [ ] **Keyframes.** Select a shape, press I over the viewport, step to a later frame, press G then X, move
+      and click. Play: the shape should travel and the fluid follow.
+- [ ] **Stepping.** Left and Right move one frame at a time. Scrub along the orange bar.
 - [ ] **File dialogs.** Save, close, reopen. Change something and press Cmd+Q: it should offer to save.
 - [ ] **Blender.** Press Cmd+E, set 40 frames, choose **Export and open**. Blender should open with
       everything in place. Switch the viewport to Rendered and play.
+- [ ] **From Blender.** Choose **File > Add Swirrel to Blender** with Blender closed. In Blender, press N,
+      open the Swirrel tab, select something animated and press **Send to Swirrel**. Connect the node that
+      appears to an emitter, then use **Fit domain to shapes** on the solver.
+- [ ] **Back into Blender.** Export for Blender with **Export only**, then press **Bring in simulation** in the
+      Swirrel tab.
+- [ ] **Video.** Export a video and open it in QuickTime. Press F12 for a single picture.
 - [ ] **High resolution.** Set the solver's Resolution to 256. It should run slowly or explain that
       memory ran out, never crash.
 

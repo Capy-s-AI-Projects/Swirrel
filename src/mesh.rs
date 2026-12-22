@@ -162,7 +162,7 @@ fn crossings(tris: &[Tri], lo: Vec3, cell: Vec3, axis: usize) -> Vec<i16> {
     }
     let s = stride[axis];
     for i in 0..n.len() {
-        if i / s % N > 0 {
+        if !(i / s).is_multiple_of(N) {
             n[i] += n[i - s];
         }
     }

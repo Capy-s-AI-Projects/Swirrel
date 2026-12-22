@@ -1,6 +1,7 @@
 //! Command line: everything the app does, without a window.
 
 use crate::export::Bake;
+use crate::export::film::Film;
 use crate::gpu::Gpu;
 use crate::graph::MeshCache;
 use crate::project::Project;
@@ -17,12 +18,13 @@ Swirrel: realtime smoke, fire and liquid
   swirrel presets                    List the built-in presets
   swirrel bake <project> [options]   Export a VDB sequence for Blender
   swirrel render <project> [options] Save a picture of one frame
+  swirrel film <project> [options]   Save a video of the whole run
   swirrel bench [project]            Measure speed on this computer
   swirrel info                       Show which GPU is used
 
 <project> is a .swirrel file or a preset name.
 
-  -o, --out <path>       Output folder (bake) or PNG file (render)
+  -o, --out <path>       Output folder (bake, film) or PNG file (render)
       --frames <n>       How many frames to bake
       --frame <n>        Which frame to render (default 60)
       --size <WxH>       Picture size (default 1280x720)
@@ -110,6 +112,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<Outcome> {
         Some("info") => println!("{}", Gpu::headless()?.name),
         Some("bake") => bake(&a, project()?)?,
         Some("render") => render(&a, project()?)?,
+        Some("film") => film(&a, project()?)?,
         Some("bench") => bench(&a)?,
         Some(f) if Path::new(f).is_file() => return Ok(Outcome::OpenApp(Some(f.into()))),
         Some(f) => bail!("'{f}' is not a command or a file. Try --help"),
@@ -132,6 +135,18 @@ fn bake(a: &Args, what: &str) -> Result<()> {
     eprintln!();
     println!("{} frames, {:.1} MB, {:.1} s", b.done, b.bytes as f64 / 1e6, start.elapsed().as_secs_f32());
     println!("{}", b.manifest().display());
+    Ok(())
+}
+
+fn film(a: &Args, what: &str) -> Result<()> {
+    let (p, name) = load(what, a)?;
+    let gpu = Gpu::headless()?;
+    let mut f = Film::start(&gpu, &p, a.out.as_deref().unwrap_or(Path::new("exports")), &name, a.size, true)?;
+    while !f.step(&gpu)? {
+        eprint!("\rframe {}/{}", f.done, f.total);
+    }
+    eprintln!();
+    println!("{} ({:.1} MB)", f.path.display(), f.bytes as f64 / 1e6);
     Ok(())
 }
 

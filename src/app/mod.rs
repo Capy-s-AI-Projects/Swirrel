@@ -9,6 +9,7 @@ mod timeline;
 mod transform;
 mod viewport;
 
+use crate::export::film::{self, Film};
 use crate::export::{Bake, blender};
 use crate::gpu::{Gpu, device_descriptor};
 use crate::graph::{Graph, Issue, MeshCache, NodeType, Value};
@@ -63,6 +64,9 @@ struct Settings {
     blender: Option<PathBuf>,
     export_to: PathBuf,
     velocity: bool,
+    /// What the export window makes, and the size of its pictures.
+    format: Format,
+    size: [u32; 2],
     looping: bool,
     show_graph: bool,
     /// When objects from Blender were last picked up.
@@ -76,6 +80,8 @@ impl Default for Settings {
             blender: None,
             export_to: home.unwrap_or_default().join("Swirrel Exports"),
             velocity: true,
+            format: Format::Blender,
+            size: [1920, 1080],
             looping: true,
             show_graph: true,
             inbox: SystemTime::now(),
@@ -91,11 +97,49 @@ enum Leaving {
     Preset(&'static str),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Format {
+    Blender,
+    Video,
+    Pictures,
+}
+
+enum Job {
+    Bake(Box<Bake>),
+    Film(Box<Film>),
+}
+
+impl Job {
+    fn step(&mut self, gpu: &Gpu) -> Result<bool> {
+        match self {
+            Self::Bake(b) => b.step(gpu),
+            Self::Film(f) => f.step(gpu),
+        }
+    }
+
+    /// Frames finished, frames wanted, bytes written.
+    fn progress(&self) -> (u32, u32, u64) {
+        match self {
+            Self::Bake(b) => (b.done, b.total, b.bytes),
+            Self::Film(f) => (f.done, f.total, f.bytes),
+        }
+    }
+
+    /// Ends after the frames already made, which are kept.
+    fn stop(&mut self) {
+        match self {
+            Self::Bake(b) => b.total = b.done.max(1),
+            Self::Film(f) => f.total = f.done.max(1),
+        }
+    }
+}
+
 enum Export {
     Closed,
     Setup { name: String, error: Option<String> },
-    Running { bake: Box<Bake>, open_after: bool, started: Instant },
-    Done { manifest: PathBuf, summary: String, error: Option<String> },
+    Running { job: Job, open_after: bool, started: Instant },
+    /// `file` is the manifest of a bake, a video, or a folder of pictures.
+    Done { file: PathBuf, bake: bool, summary: String, error: Option<String> },
 }
 
 struct App {
@@ -188,7 +232,7 @@ impl App {
         let gpu = Gpu::new(state.device.clone(), state.queue.clone(), &state.adapter.get_info());
         let renderer = Renderer::new(&gpu, [64, 64]);
         let texture = state.renderer.write().register_native_texture(&gpu.device, &renderer.image_view, wgpu::FilterMode::Linear);
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_else(Settings::default);
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
         let project = crate::presets::load("Campfire").unwrap();
         let mut app = Self {
             gpu,
@@ -397,6 +441,9 @@ impl App {
             if key(none, k) && let Some(f) = timeline::neighbour(&self.project.graph, &self.view.selected, self.playhead, forward) {
                 self.seek(f);
             }
+        }
+        if key(none, Key::F12) {
+            self.save_picture();
         }
         if key(Modifiers::COMMAND, Key::G) {
             self.settings.show_graph = !self.settings.show_graph;
@@ -702,9 +749,13 @@ impl App {
                     self.save(true);
                 }
                 ui.separator();
-                if item(ui, "Export to Blender…", &EXPORT) {
+                if item(ui, "Export…", &EXPORT) {
                     self.open_export();
                 }
+                if ui.add(Button::new("Save picture of this frame").shortcut_text("F12")).clicked() {
+                    self.save_picture();
+                }
+                ui.separator();
                 if ui.add_enabled(self.installing.is_none(), Button::new("Add Swirrel to Blender")).on_hover_text("Adds a Swirrel tab to Blender's sidebar, for sending objects here").clicked() {
                     self.install_addon(&ctx);
                 }
@@ -746,7 +797,7 @@ impl App {
             let title = format!("{}{}", self.name(), if self.dirty() { " •" } else { "" });
             ui.painter().text(ui.max_rect().center(), Align2::CENTER_CENTER, title, theme::medium(12.5), theme::MUTED);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Export to Blender").clicked() {
+                if ui.button("Export").on_hover_text("To Blender, a video or pictures").clicked() {
                     self.open_export();
                 }
             });
@@ -857,10 +908,32 @@ impl App {
     }
 
     fn start_export(&mut self, name: &str, open_after: bool) {
-        self.export = match Bake::start(&self.gpu, &self.project, &self.settings.export_to, name, self.settings.velocity) {
-            Ok(bake) => Export::Running { bake: Box::new(bake), open_after, started: Instant::now() },
+        let (gpu, p, to) = (&self.gpu, &self.project, &self.settings.export_to);
+        let job = match self.settings.format {
+            Format::Blender => Bake::start(gpu, p, to, name, self.settings.velocity).map(|b| Job::Bake(Box::new(b))),
+            f => Film::start(gpu, p, to, name, self.settings.size, f == Format::Video).map(|f| Job::Film(Box::new(f))),
+        };
+        self.export = match job {
+            Ok(job) => Export::Running { job, open_after, started: Instant::now() },
             Err(e) => Export::Setup { name: name.into(), error: Some(format!("{e:#}")) },
         };
+    }
+
+    /// Saves the frame on screen as a picture.
+    fn save_picture(&mut self) {
+        let (Some(r), Some(scene)) = (&self.runner, &self.scene) else { return };
+        let to = &self.settings.export_to;
+        let path = crate::export::fresh_dir(to, &format!("{}_{:04}.png", crate::export::safe_name(&self.name()), self.shown));
+        let kept = if self.shown == r.frame { None } else { self.cache.get(self.shown) };
+        let made = std::fs::create_dir_all(to).map_err(Into::into).and_then(|()| {
+            film::picture(&self.gpu, &path, self.settings.size, |view| {
+                view.draw_frame(&self.gpu, &r.shared, &r.sim, kept, &self.project.camera, &scene.look);
+            })
+        });
+        self.say(match made {
+            Ok(()) => format!("Saved {} in {}", path.file_name().unwrap_or_default().to_string_lossy(), to.file_name().unwrap_or_default().to_string_lossy()),
+            Err(e) => format!("{e:#}"),
+        });
     }
 
     /// Puts the Swirrel panel into Blender, on another thread since Blender takes a while to start.
@@ -894,26 +967,27 @@ impl App {
     }
 
     fn export_window(&mut self, ctx: &egui::Context) {
-        if let Export::Running { bake, open_after, started } = &mut self.export {
+        if let Export::Running { job, open_after, started } = &mut self.export {
             ctx.request_repaint();
-            let end = match bake.step(&self.gpu) {
+            let end = match job.step(&self.gpu) {
                 Ok(false) => None,
                 Ok(true) => Some(None),
                 Err(e) => Some(Some(format!("{e:#}"))),
             };
             if let Some(mut error) = end {
-                let summary = format!(
-                    "{} of {} frames, {:.1} MB, {:.0} s",
-                    bake.done, bake.total, bake.bytes as f64 / 1e6, started.elapsed().as_secs_f32()
-                );
-                let (manifest, open) = (bake.manifest(), *open_after && error.is_none());
-                if error.is_none() {
-                    error = blender::announce(&manifest, inbox::folder().parent().unwrap()).err().map(|e| format!("{e:#}"));
+                let (done, total, bytes) = job.progress();
+                let summary = format!("{done} of {total} frames, {:.1} MB, {:.0} s", bytes as f64 / 1e6, started.elapsed().as_secs_f32());
+                let (file, bake) = match job {
+                    Job::Bake(b) => (b.manifest(), true),
+                    Job::Film(f) => (f.path.clone(), false),
+                };
+                if bake && error.is_none() {
+                    error = blender::announce(&file, inbox::folder().parent().unwrap()).err().map(|e| format!("{e:#}"));
+                    if *open_after && error.is_none() {
+                        error = self.send_to_blender(&file);
+                    }
                 }
-                if open {
-                    error = self.send_to_blender(&manifest);
-                }
-                self.export = Export::Done { manifest, summary, error };
+                self.export = Export::Done { file, bake, summary, error };
             }
         }
         if matches!(self.export, Export::Closed) {
@@ -925,11 +999,18 @@ impl App {
         let has_blender = self.blender().is_some();
         let response = egui::Modal::new(egui::Id::unique("export")).frame(dialog(ctx)).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Export to Blender");
+            ui.heading("Export");
             ui.add_space(6.0);
             match &mut self.export {
                 Export::Closed => {}
                 Export::Setup { name, error } => {
+                    ui.horizontal(|ui| {
+                        for (f, text) in [(Format::Blender, "Blender"), (Format::Video, "Video"), (Format::Pictures, "Pictures")] {
+                            ui.selectable_value(&mut self.settings.format, f, text);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let format = self.settings.format;
                     egui::Grid::new("export fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label(RichText::new("Name").color(theme::MUTED));
                         ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
@@ -948,8 +1029,20 @@ impl App {
                             ui.label(RichText::new(format!("{:.1} s at {} fps", self.project.frames as f32 / self.project.fps, self.project.fps)).color(theme::MUTED));
                         });
                         ui.end_row();
-                        ui.label(RichText::new("Motion blur").color(theme::MUTED));
-                        ui.checkbox(&mut self.settings.velocity, "Include velocity").on_hover_text("Makes files larger");
+                        if format == Format::Blender {
+                            ui.label(RichText::new("Motion blur").color(theme::MUTED));
+                            ui.checkbox(&mut self.settings.velocity, "Include velocity").on_hover_text("Makes files larger");
+                        } else {
+                            ui.label(RichText::new("Size").color(theme::MUTED));
+                            ui.horizontal(|ui| {
+                                let largest = if format == Format::Video { 3840 } else { film::LARGEST };
+                                let [w, h] = &mut self.settings.size;
+                                ui.add(DragValue::new(w).range(16..=largest).speed(4.0));
+                                ui.label(RichText::new("×").color(theme::MUTED));
+                                ui.add(DragValue::new(h).range(16..=largest).speed(4.0).suffix(" px"));
+                                ui.label(RichText::new("from this view").color(theme::MUTED));
+                            });
+                        }
                         ui.end_row();
                     });
                     if let Some(e) = error {
@@ -957,44 +1050,55 @@ impl App {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let b = Button::new(RichText::new("Export and open").color(Color32::BLACK)).fill(theme::ACCENT);
-                        if ui.add_enabled(has_blender, b).on_disabled_hover_text("Blender was not found").clicked() {
-                            start = Some((name.clone(), true));
-                        }
-                        if ui.button("Export only").clicked() {
-                            start = Some((name.clone(), false));
-                        }
-                        if !has_blender {
-                            find = ui.button("Find Blender…").clicked();
+                        let main = |text| Button::new(RichText::new(text).color(Color32::BLACK)).fill(theme::ACCENT);
+                        if format != Format::Blender {
+                            if ui.add(main("Render")).clicked() {
+                                start = Some((name.clone(), false));
+                            }
+                        } else {
+                            if ui.add_enabled(has_blender, main("Export and open")).on_disabled_hover_text("Blender was not found").clicked() {
+                                start = Some((name.clone(), true));
+                            }
+                            if ui.button("Export only").clicked() {
+                                start = Some((name.clone(), false));
+                            }
+                            if !has_blender {
+                                find = ui.button("Find Blender…").clicked();
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Cancel").clicked());
                     });
                 }
-                Export::Running { bake, started, .. } => {
-                    let done = bake.done as f32 / bake.total as f32;
+                Export::Running { job, started, .. } => {
+                    let (frame, total, _) = job.progress();
+                    let done = frame as f32 / total as f32;
                     ui.add(egui::ProgressBar::new(done).fill(theme::ACCENT).desired_height(6.0));
                     let left = started.elapsed().as_secs_f32() / done.max(1e-3) * (1.0 - done);
                     ui.horizontal(|ui| {
-                        let text = format!("Frame {} of {}   about {:.0} s left", bake.done, bake.total, left);
+                        let text = format!("Frame {frame} of {total}   about {left:.0} s left");
                         ui.label(RichText::new(text).color(theme::MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Stop").on_hover_text("Keeps the frames already exported").clicked() {
-                                bake.total = bake.done.max(1);
+                                job.stop();
                             }
                         });
                     });
                 }
-                Export::Done { manifest, summary, error } => {
+                Export::Done { file, bake, summary, error } => {
                     ui.label(summary.as_str());
                     if let Some(e) = error {
                         ui.label(RichText::new(e.as_str()).color(theme::WARN));
                     }
                     ui.add_space(10.0);
-                    let manifest = manifest.clone();
+                    let (file, bake) = (file.clone(), *bake);
                     ui.horizontal(|ui| {
-                        if has_blender {
+                        if !bake {
+                            if ui.button("Open").clicked() {
+                                show(&file);
+                            }
+                        } else if has_blender {
                             if ui.button("Open in Blender").clicked() {
-                                let failed = self.send_to_blender(&manifest);
+                                let failed = self.send_to_blender(&file);
                                 if let Export::Done { error, .. } = &mut self.export {
                                     *error = failed;
                                 }
@@ -1003,8 +1107,7 @@ impl App {
                             find = ui.button("Find Blender…").clicked();
                         }
                         if ui.button("Show files").clicked() {
-                            let tool = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
-                            let _ = std::process::Command::new(tool).arg(manifest.parent().unwrap()).spawn();
+                            show(file.parent().unwrap());
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Done").clicked());
                     });
@@ -1084,7 +1187,7 @@ impl eframe::App for App {
         if let Some(id) = self.view.focus().filter(|id| self.project.graph.nodes.contains_key(id)) {
             let at = self.now();
             let mut asked = inspector::Asked::default();
-            Panel::right("inspector").default_size(270.0).size_range(240.0..=420.0).frame(bar(Margin::symmetric(10, 6))).show(ui, |ui| {
+            Panel::right("inspector").default_size(284.0).size_range(260.0..=420.0).frame(bar(Margin::symmetric(10, 6))).show(ui, |ui| {
                 asked = inspector::show(ui, &mut self.project.graph, id, &self.issues, at);
             });
             if let Some(path) = asked.reload {
@@ -1126,6 +1229,12 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
     }
+}
+
+/// Opens a file or folder in whatever the system uses for it.
+fn show(path: &Path) {
+    let tool = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = std::process::Command::new(tool).arg(path).spawn();
 }
 
 fn dialog(ctx: &egui::Context) -> Frame {

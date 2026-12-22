@@ -38,6 +38,8 @@ jobs:
           done
       - name: Bake
         run: target/release/swirrel bake campfire --frames 20 -o bake
+      - name: Video
+        run: target/release/swirrel film campfire --frames 40 --size 960x720 -o renders
       - name: Package Swirrel.app
         run: packaging/bundle_mac.sh
       - name: Open the app

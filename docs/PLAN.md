@@ -38,12 +38,14 @@ warm-started pressure, CFL-driven substeps, reduced-resolution lighting.
 ## Nodes
 
 `Shape -> Emitter / Collider -> Solver <- Forces`, then `Solver -> Look -> Output`.
-Any number can be exposed as a socket and driven by value nodes (Number, Time, Wave, Noise, Math).
+Any number can be exposed as a socket and driven by value nodes (Number, Time, Wave, Noise, Math), or
+keyed on the timeline.
 All nodes are described in one table that drives the UI, saving and evaluation.
 
 ## Interface
 
-Viewport on top, graph below, one parameter panel for the selected node, one transport bar.
+Viewport on top, timeline and graph below, one parameter panel for the selected node. Blender's keys and
+colours, and no menus inside menus.
 Orbit, pan, zoom, frame. Drag handles for anything with a position.
 
 ## Blender
@@ -51,6 +53,20 @@ Orbit, pan, zoom, frame. Drag handles for anything with a position.
 Export bakes `density`, `temperature`, `flame` and `velocity` (gas) or `surface` and `velocity`
 (liquid) as a VDB sequence, with a script that builds the finished setup: volume, material, timing.
 "Open in Blender" runs it for you.
+
+The add-on writes objects to `.swirmesh` files: topology once, then the points of every frame. Swirrel
+turns each frame into a distance field that also stores how the surface moves, so a running character
+drags the fluid along.
+
+## Timeline
+
+Finished frames stay on the GPU, up to 2 GB. An edit only discards the frames it can affect, which is
+found by comparing what the two graphs evaluate to. Stepping and scrubbing show what an export would.
+
+## Pictures and video
+
+Drawn at twice the size and averaged down. Video is H.264 in MP4, encoded on the CPU by OpenH264, which
+is compiled in.
 
 ## Milestones
 
@@ -62,6 +78,7 @@ Export bakes `density`, `temperature`, `flame` and `velocity` (gas) or `surface`
 6. The app: viewport, node editor, inspector, transport, export
 7. macOS CI on Metal, `.app` bundle
 8. Optimisation pass, docs, Mac testing checklist
+9. Keyframes, objects from Blender, frame stepping, pictures and video
 
 ## Not in the first version
 

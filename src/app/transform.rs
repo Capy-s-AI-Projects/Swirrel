@@ -96,6 +96,9 @@ impl Transform {
             painter.line_segment([c, pointer], Stroke::new(1.0, Color32::from_white_alpha(90)));
         }
         let hint = format!("{text}     X Y Z  lock axis     Click  keep     Esc  cancel");
+        // Above the wireframes, which are drawn after this.
+        let layer = eframe::egui::LayerId::new(eframe::egui::Order::Foreground, eframe::egui::Id::unique("transform hint"));
+        let painter = ui.ctx().layer_painter(layer).with_clip_rect(lens.rect);
         let galley = painter.layout_no_wrap(hint, eframe::egui::FontId::proportional(12.0), theme::TEXT);
         let r = Align2::CENTER_TOP.anchor_size(lens.rect.center_top() + vec2(0.0, 10.0), galley.size() + vec2(20.0, 10.0));
         painter.rect_filled(r, 6.0, theme::PANEL.gamma_multiply(0.95));

@@ -7,7 +7,7 @@ use crate::graph::{Graph, Issue, Kind, NodeId, NodeType, Param, Socket, Value};
 use crate::keys::Moment;
 use eframe::egui::{self, Align, Color32, DragValue, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, vec2};
 
-const LABEL: f32 = 96.0;
+const LABEL: f32 = 108.0;
 const MARK: f32 = 14.0;
 
 /// What the inspector asks of the app.

@@ -13,6 +13,8 @@ pub struct Timeline {
     pub picked: BTreeSet<Pick>,
     /// How many frames the picked keys are being dragged by.
     slide: Option<f32>,
+    /// A press that began on a key but moved off it before the frame that saw it.
+    flick: bool,
 }
 
 /// Every keyed frame of the selected nodes, or of all nodes when the selection has none.
@@ -82,6 +84,28 @@ impl Timeline {
         let mut ease = None;
         let mut remove = false;
         let mut dropped = false;
+        // Where the button went down, which on a slow frame is not where the pointer is now.
+        let press = ui.input(|i| i.pointer.press_origin());
+        let along = |ui: &Ui| ui.input(|i| Some((i.pointer.latest_pos()?.x - i.pointer.press_origin()?.x) / per));
+        if back.drag_started_by(egui::PointerButton::Primary) || (back.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())) {
+            let near = |f: &i32| press.is_some_and(|q| (q.x - x(*f as f32)).abs() <= 7.0 && (q.y - lane).abs() <= 9.0);
+            if let Some((_, list)) = keys.iter().find(|(f, _)| near(f)) {
+                self.flick = true;
+                if !list.iter().any(|k| self.picked.contains(k)) {
+                    if !extend {
+                        self.picked.clear();
+                    }
+                    self.picked.extend(list.iter().cloned());
+                }
+            }
+        }
+        if self.flick {
+            if ui.input(|i| i.pointer.primary_down()) {
+                self.slide = along(ui);
+            } else {
+                dropped = true;
+            }
+        }
         for (f, list) in &keys {
             let on = list.iter().any(|k| self.picked.contains(k));
             let shift = if on { self.slide.unwrap_or(0.0).round() } else { 0.0 };
@@ -100,7 +124,7 @@ impl Timeline {
                 }
             }
             if hit.dragged() {
-                *self.slide.get_or_insert(0.0) += hit.drag_delta().x / per;
+                self.slide = along(ui).or(self.slide);
             }
             dropped |= hit.drag_stopped();
             diamond(&p, at, 5.5, if on { theme::PICKED } else { Color32::from_gray(190) }, true);
@@ -138,6 +162,10 @@ impl Timeline {
         p.rect_filled(tag, 4.0, theme::PLAYHEAD);
         p.galley(tag.center() - label.size() * 0.5, label, Color32::WHITE);
 
+        if std::mem::take(&mut self.flick) {
+            self.flick = !dropped;
+            return None;
+        }
         if back.clicked() {
             self.picked.clear();
         }
@@ -214,7 +242,7 @@ mod tests {
         let frames = |g: &Graph| g.nodes[&n].keys.get("value").map_or(vec![], |k| k.iter().map(|k| k.frame).collect());
         assert_eq!(neighbour(&g, &[].into(), 10, true), Some(20));
         assert_eq!(neighbour(&g, &[].into(), 10, false), Some(1));
-        let mut t = Timeline { picked: [(n, "value".into(), 10)].into(), slide: None };
+        let mut t = Timeline { picked: [(n, "value".into(), 10)].into(), ..Default::default() };
         t.shift(&mut g, 10);
         assert_eq!(frames(&g), [1, 20]);
         assert_eq!(g.nodes[&n].keys["value"][1].value, 5.0);

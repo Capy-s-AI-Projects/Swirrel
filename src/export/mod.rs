@@ -1,6 +1,7 @@
 //! Baking a project to a folder Blender can open in one click.
 
 pub mod blender;
+pub mod film;
 pub mod vdb;
 
 use crate::gpu::Gpu;
@@ -46,10 +47,11 @@ enum Volumes {
     Liquid { dims: [u32; 3], field: Vec<[f16; 4]> },
 }
 
-/// A folder that does not exist yet, so a bake never replaces an earlier one.
+/// A folder or file that does not exist yet, so an export never replaces an earlier one.
 pub fn fresh_dir(parent: &Path, name: &str) -> PathBuf {
+    let (stem, end) = name.rfind('.').filter(|i| *i > 0).map_or((name, ""), |i| name.split_at(i));
     (1..)
-        .map(|n| parent.join(if n == 1 { name.to_string() } else { format!("{name}_v{n:03}") }))
+        .map(|n| parent.join(if n == 1 { name.to_string() } else { format!("{stem}_v{n:03}{end}") }))
         .find(|p| !p.exists())
         .unwrap()
 }
@@ -259,5 +261,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("a")).unwrap();
         assert_eq!(fresh_dir(&dir, "a"), dir.join("a_v002"));
         assert_eq!(fresh_dir(&dir, "b"), dir.join("b"));
+        std::fs::write(dir.join("c.mp4"), "").unwrap();
+        assert_eq!(fresh_dir(&dir, "c.mp4"), dir.join("c_v002.mp4"));
     }
 }

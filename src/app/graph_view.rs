@@ -25,6 +25,8 @@ pub struct GraphView {
     fit: bool,
     /// Selected nodes follow the pointer until a click, as after G in Blender.
     grab: Option<Graph>,
+    /// The click that ended a grab is still going, and should do nothing else.
+    settling: bool,
     /// The panel's area when last drawn.
     pub area: Rect,
 }
@@ -47,7 +49,7 @@ struct Menu {
 
 impl Default for GraphView {
     fn default() -> Self {
-        Self { pan: Vec2::ZERO, zoom: 1.0, selected: BTreeSet::new(), wire: None, lasso: None, menu: None, fit: true, grab: None, area: Rect::NOTHING }
+        Self { pan: Vec2::ZERO, zoom: 1.0, selected: BTreeSet::new(), wire: None, lasso: None, menu: None, fit: true, grab: None, settling: false, area: Rect::NOTHING }
     }
 }
 
@@ -145,6 +147,8 @@ impl GraphView {
         let rect = ui.available_rect_before_wrap();
         self.area = rect;
         self.follow(ui, g);
+        self.settling &= ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let kept = self.settling.then(|| self.selected.clone());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::BACK);
         let back = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -253,6 +257,10 @@ impl GraphView {
         if let Some(m) = &mut self.menu && m.place == Pos2::ZERO {
             m.place = if rect.contains(m.at) { to_graph(m.at) } else { to_graph(rect.center()) };
         }
+        if let Some(kept) = kept {
+            self.selected = kept;
+            (self.menu, self.lasso) = (None, None);
+        }
         self.add_menu(ui, g);
     }
 
@@ -273,6 +281,7 @@ impl GraphView {
         }
         if keep || cancel {
             self.grab = None;
+            self.settling = true;
         }
     }
 
