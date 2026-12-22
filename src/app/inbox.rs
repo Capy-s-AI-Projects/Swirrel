@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
-/// Shared with the Blender add-on, which must agree on it.
-pub fn folder() -> PathBuf {
+/// Where Swirrel and its Blender add-on leave things for each other. Both must agree on it.
+pub fn home() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    home.join("Swirrel Exports").join("From Blender")
+    home.join("Swirrel Exports")
+}
+
+pub fn folder() -> PathBuf {
+    home().join("From Blender")
 }
 
 pub fn is_object(path: &Path) -> bool {

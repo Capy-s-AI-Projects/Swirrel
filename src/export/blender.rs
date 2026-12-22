@@ -58,8 +58,20 @@ pub fn install(blender: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tells the add-on where this program is, so Blender can draw with it.
+pub fn introduce(home: &Path) -> Result<()> {
+    let me = std::env::current_exe()?;
+    // Until it is moved, macOS runs a downloaded app from a hidden place that changes every time.
+    if me.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return Ok(());
+    }
+    std::fs::create_dir_all(home)?;
+    Ok(std::fs::write(home.join("app.txt"), me.display().to_string())?)
+}
+
 /// Tells the add-on where the newest export is.
 pub fn announce(manifest: &Path, home: &Path) -> Result<()> {
+    introduce(home)?;
     std::fs::create_dir_all(home)?;
     Ok(std::fs::write(home.join("latest.txt"), manifest.display().to_string())?)
 }

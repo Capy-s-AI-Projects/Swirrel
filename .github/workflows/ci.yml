@@ -91,6 +91,13 @@ jobs:
             check bakes/campfire 38 engine $rest fire.png
             check bakes/dam_break 22 engine $rest water.png
           done
+      - name: The live view, in a window
+        env:
+          SWIRREL_APP: ${{ github.workspace }}/Swirrel.app/Contents/MacOS/swirrel
+        run: |
+          for rest in EEVEE CYCLES; do
+            /Applications/Blender.app/Contents/MacOS/Blender --factory-startup --window-geometry 0 0 1280 800 --python tools/check_live.py -- bakes/campfire 38 engine $rest
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

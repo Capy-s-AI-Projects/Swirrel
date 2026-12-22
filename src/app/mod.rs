@@ -238,6 +238,10 @@ impl App {
         let texture = state.renderer.write().register_native_texture(&gpu.device, &renderer.image_view, wgpu::FilterMode::Linear);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
         let project = crate::presets::load("Campfire").unwrap();
+        if inbox::home().is_dir() {
+            // Swirrel may have moved since. Blender can still find it without this, only slower.
+            let _ = blender::introduce(&inbox::home());
+        }
         let mut app = Self {
             gpu,
             inbox: inbox::watch(cc.egui_ctx.clone(), settings.inbox),
@@ -1032,7 +1036,8 @@ impl App {
         let (send, done) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = send.send(blender::install(&program));
+            let done = blender::install(&program).and_then(|()| blender::introduce(&inbox::home()));
+            let _ = send.send(done);
             ctx.request_repaint();
         });
         self.installing = Some(done);
@@ -1067,7 +1072,7 @@ impl App {
                     Job::Film(f) => (f.path.clone(), false),
                 };
                 if bake && error.is_none() {
-                    error = blender::announce(&file, inbox::folder().parent().unwrap()).err().map(|e| format!("{e:#}"));
+                    error = blender::announce(&file, &inbox::home()).err().map(|e| format!("{e:#}"));
                     if *open_after && error.is_none() {
                         error = self.send_to_blender(&file);
                     }

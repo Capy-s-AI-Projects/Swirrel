@@ -13,7 +13,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 3, 0),
+    "version": (0, 4, 0),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -1216,7 +1216,7 @@ class Helper:
         self.scene = None
 
     def run(self):
-        bpy.app.handlers.render_stats.append(self._stats)
+        threading.Thread(target=self._watch, args=(os.getppid(),), daemon=True).start()
         for line in sys.stdin:
             job = json.loads(line)
             try:
@@ -1231,26 +1231,33 @@ class Helper:
                 answer = {"error": str(error)}
             self._say(answer)
 
+    def _watch(self, parent):
+        """Quits when the Blender that asked is gone, even halfway through a render."""
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(1)
+
     def _say(self, answer):
         # On a line of its own, whatever Blender printed last.
-        try:
-            print("\n" + json.dumps({"ok": 1, **answer} if "progress" not in answer and "error" not in answer else answer), flush=True)
-        except OSError:
-            os._exit(1)  # The Blender that asked is gone, perhaps halfway through a render.
+        print("\n" + json.dumps({"ok": 1, **answer} if "progress" not in answer and "error" not in answer else answer), flush=True)
 
     def _stats(self, text, *_):
-        found = re.search(r"(\d+) ?/ ?(\d+)", text if isinstance(text, str) else "")
         now = time.monotonic()
-        if found and self.watched and now - self.told > 0.2:
-            self.told = now
-            share = int(found[1]) / max(int(found[2]), 1)
-            self._say({"progress": share, "text": f"Rendering {found[1]} / {found[2]} samples"})
+        if not self.watched or now - self.told < 0.2 or not isinstance(text, str):
+            return
+        self.told = now
+        found = re.search(r"(\d+) ?/ ?(\d+)", text)
+        # Cycles puts its memory in front.
+        said = f"Rendering {found[1]} / {found[2]} samples" if found else text.split("|", 1)[-1].strip()
+        self._say({"progress": int(found[1]) / max(int(found[2]), 1) if found else 0, "text": said})
 
     told = 0
     watched = False
 
     def open(self, job):
         bpy.ops.wm.open_mainfile(filepath=job["open"], load_ui=False, use_scripts=True)
+        # Opening a file clears these.
+        bpy.app.handlers.render_stats.append(self._stats)
         self.scene = scene = bpy.data.scenes[job["scene"]]
         for window in bpy.context.window_manager.windows:
             window.scene = scene
@@ -1720,6 +1727,9 @@ def unregister():
 
 
 def main(manifest):
+    # Without the add-on, the engine is there for as long as this Blender is open.
+    if "swirrel_blender" not in bpy.context.preferences.addons:
+        register()
     context = bpy.context
     if _is_untouched_startup(context.scene):
         for item in list(context.scene.objects):
