@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 import zlib
 
 import bpy
@@ -621,12 +622,12 @@ class Program:
         except OSError:
             pass  # It has ended. The loop below finds out why.
         while True:
+            if stop():
+                self.close()
+                raise Stopped
             try:
                 line = self.lines.get(timeout=0.1)
             except queue.Empty:
-                if stop():
-                    self.close()
-                    raise Stopped from None
                 continue
             if line is None:
                 self.close()
@@ -962,6 +963,43 @@ class SwirrelRenderEngine(bpy.types.RenderEngine):
             result.layers[0].passes["Combined"].rect.foreach_set(pixels)
         self.end_result(result)
 
+    # The viewport, in Rendered shading.
+
+    def view_update(self, context, depsgraph):
+        view = self._view()
+        try:
+            view.fluids, view.lamps = scene_fluids(depsgraph), scene_lamps(depsgraph)
+        except RuntimeError as error:
+            LIVE.trouble = str(error)
+
+    def view_draw(self, context, depsgraph):
+        import gpu
+        from gpu_extras.presets import draw_texture_2d
+
+        view, region = self._view(), context.region
+        if view.fluids is None:
+            self.view_update(context, depsgraph)
+        view.look(context)
+        LIVE.wake(view)
+        if view.pixels is not None:
+            (wide, high), pixels = view.pixels
+            view.pixels = None
+            view.texture = gpu.types.GPUTexture((wide, high), format="RGBA16F", data=gpu.types.Buffer("FLOAT", len(pixels), pixels))
+            view.texture.filter_mode(True)
+        if view.texture:
+            gpu.state.blend_set("ALPHA_PREMULT")
+            self.bind_display_space_shader(depsgraph.scene)
+            draw_texture_2d(view.texture, (0, 0), region.width, region.height)
+            self.unbind_display_space_shader()
+            gpu.state.blend_set("NONE")
+        self.update_stats("", f"Swirrel: {LIVE.trouble}" if LIVE.trouble else "" if view.texture else "Swirrel is starting")
+
+    def _view(self):
+        view = getattr(self, "live", None)
+        if view is None:
+            view = self.live = View()
+        return view
+
 
 @bpy.app.handlers.persistent
 def _on_render_start(scene, *_):
@@ -973,6 +1011,201 @@ def _on_render_start(scene, *_):
 def _on_render_end(scene, *_):
     if scene.render.engine == "SWIRREL":
         SESSION.rest()
+
+
+# --- The live view. Pictures are made in the background just like F12's: a quick one while things move, then finer
+# --- ones once they are still.
+
+# How large and how fine: the share of the viewport's size, and the most samples.
+STEPS = {"EEVEE": ((0.5, 1), (1, 16)), "CYCLES": ((0.5, 2), (1, 16), (1, 64))}
+# Seconds a picture may take while things move, before its size shrinks.
+QUICK = 0.12
+
+
+def _settings(scene):
+    """Every setting of the engine that draws the rest. Blender does not say when one changes."""
+    owner = scene.eevee if scene.swirrel.rest == "EEVEE" else scene.cycles
+    values = [getattr(owner, p.identifier) for p in owner.bl_rna.properties if p.type in {"BOOLEAN", "INT", "FLOAT", "ENUM"}]
+    return [v if isinstance(v, (bool, int, float, str)) else str(list(v)) for v in values] + [scene.render.film_transparent]
+
+
+class View:
+    """What one viewport looks at, and its latest picture."""
+
+    def __init__(self):
+        self.fluids = self.lamps = None
+        self.wanted = self.made = None
+        self.step = 0
+        self.pixels = self.texture = None
+
+    def look(self, context):
+        space, region, lens = context.space_data, context.region_data, context.region_data.window_matrix
+        place = region.view_matrix.inverted()
+        flat = not region.is_perspective if region.view_perspective != "CAMERA" else lens[3][3] == 1
+        ends = [space.clip_start, space.clip_end]
+        if region.view_perspective == "CAMERA" and space.camera and space.camera.type == "CAMERA":
+            ends = [space.camera.data.clip_start, space.camera.data.clip_end]
+        elif flat:
+            # Without perspective the viewport also sees what is behind it.
+            place = place @ Matrix.Translation((0, 0, space.clip_end / 2))
+        scene, layer = context.scene, context.view_layer
+        self.wanted = {
+            "scene": scene.name_full, "layer": layer.name, "rest": scene.swirrel.rest,
+            "settings": _settings(scene),
+            "frame": scene.frame_current, "subframe": scene.frame_subframe, "edits": LIVE.edits,
+            "fluids": self.fluids, "lamps": self.lamps,
+            "shown": sorted(o.name for o in layer.objects if o.visible_get(view_layer=layer, viewport=space)),
+            "size": [context.region.width, context.region.height],
+            "view": {
+                "matrix": _rows(place), "flat": flat, "ends": ends,
+                # Blender counts a camera's shift in widths of its picture.
+                "wide": 1 / lens[0][0],
+                "shift": [-lens[0][3] / 2, -lens[1][3] / 2 * lens[0][0] / lens[1][1]] if flat else
+                         [lens[0][2] / 2, lens[1][2] / 2 * lens[0][0] / lens[1][1]],
+            },
+            "eye": eye_from(lens, place),
+        }
+
+    def steps(self, scene):
+        rest = scene.swirrel.rest
+        most = (scene.eevee.taa_samples if rest == "EEVEE" else scene.cycles.preview_samples) or 1024
+        return [(share, min(samples, most)) for share, samples in STEPS[rest]]
+
+
+class Live:
+    """Makes the viewports' pictures, one at a time."""
+
+    # Of what is wanted, what the fluid's own light and shadow hang on.
+    SETTING = ("scene", "layer", "rest", "settings", "frame", "subframe", "edits", "fluids", "lamps", "shown")
+
+    def __init__(self):
+        self.session = Session()
+        self.views = weakref.WeakSet()
+        self.edits = 0
+        self.trouble = ""
+        self.share = 0.5
+        self.busy = None
+        self.idle_since = None
+        self.setting = self.opened = None
+
+    def wake(self, view):
+        self.views.add(view)
+        if not bpy.app.timers.is_registered(self.tick):
+            bpy.app.timers.register(self.tick)
+
+    def tick(self):
+        """Runs between redraws, on Blender's own thread. Hands over finished pictures and starts the next."""
+        if self.busy:
+            thread, view, job, result = self.busy
+            if thread.is_alive():
+                return 0.01
+            self.busy = None
+            self._finish(view(), job, result)
+        if bpy.app.is_job_running("RENDER"):
+            return 0.25
+        if not self.views:
+            # Nobody is looking. Keep the programs for a while in case the user comes back.
+            self.idle_since = self.idle_since or time.monotonic()
+            if time.monotonic() - self.idle_since < 30:
+                return 0.5
+            self.close()
+            return None
+        self.idle_since = None
+        for view in list(self.views):
+            if self._start(view):
+                return 0.01
+        return 0.05
+
+    def _start(self, view):
+        wanted = view.wanted
+        scene = wanted and bpy.data.scenes.get(wanted["scene"])
+        if not scene or self.trouble and view.made == wanted:
+            return False
+        steps = view.steps(scene)
+        if view.made != wanted:
+            view.step = 0
+        elif view.step >= len(steps):
+            return False
+        share, samples = steps[view.step]
+        size = [max(round(n * (self.share if view.step == 0 else share)), 8) for n in wanted["size"]]
+        job = {
+            "do": "live", "size": size, "samples": samples, "engine": REST[wanted["rest"]], "sharp": view.step > 0,
+            "folder": os.path.dirname(self.session.path("")), "scene": scene.name, **{k: wanted[k] for k in ("layer", "frame", "subframe", "shown", "view")},
+        }
+        copy = [wanted[k] for k in ("scene", "rest", "settings", "edits")]
+        helper = self.session.programs.get("helper")
+        if self.opened != copy or not (helper and helper.alive):
+            job["open"] = self.session.path("scene.blend")
+            bpy.data.libraries.write(job["open"], {scene}, path_remap="ABSOLUTE", fake_user=False)
+            self.opened, self.setting = copy, None
+        setting = {k: wanted[k] for k in self.SETTING}
+        fresh = self.setting != setting
+        self.setting = setting
+        view.made, self.trouble = wanted, ""
+        result = {}
+        thread = threading.Thread(target=self._make, args=(job, wanted, fresh, result), daemon=True)
+        self.busy = (thread, weakref.ref(view), job, result)
+        thread.start()
+        return True
+
+    def _make(self, job, wanted, fresh, result):
+        """On a thread of its own, so nothing here may touch Blender."""
+        start = time.monotonic()
+        try:
+            swirrel = self.session.swirrel()
+            if fresh:
+                plan = swirrel.ask({
+                    "do": "prepare", "fluids": wanted["fluids"], "lamps": wanted["lamps"], "folder": job["folder"],
+                })
+                job["plan"] = plan if wanted["fluids"] else None
+            made = self.session.helper().ask(job)
+            out = os.path.join(job["folder"], "live.bin")
+            swirrel.ask({"do": "draw", "camera": wanted["eye"], "frame": wanted["frame"], "out": out, **made})
+            result["pixels"] = (job["size"], np.fromfile(out, np.float32))
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            result["error"] = str(error)
+        result["took"] = time.monotonic() - start
+
+    def _finish(self, view, job, result):
+        if "error" in result:
+            self.trouble, self.opened = result["error"], None
+        elif view:
+            if view.step == 0 and "plan" not in job:
+                self.share = min(max(self.share * math.sqrt(QUICK / result["took"]), 0.2), 1)
+            view.pixels = result["pixels"]
+            view.step += 1
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D" and area.spaces.active.shading.type == "RENDERED":
+                    area.tag_redraw()
+
+    def close(self):
+        if bpy.app.timers.is_registered(self.tick):
+            bpy.app.timers.unregister(self.tick)
+        self.session.close()
+        self.busy = self.idle_since = self.setting = self.opened = None
+
+
+LIVE = Live()
+atexit.register(LIVE.close)
+
+
+@bpy.app.handlers.persistent
+def _on_edit(scene, depsgraph=None):
+    """Notes when the scene's copy is out of date. Changes to a fluid alone, or to nothing visible, leave it as it is."""
+    if not LIVE.views:
+        return
+    for update in depsgraph.updates if depsgraph else ():
+        item = update.id.original
+        fluid = manifest_of(item) if isinstance(item, bpy.types.Volume) else isinstance(item, bpy.types.Object) and _cache_of(item)
+        if not fluid and (update.is_updated_geometry or update.is_updated_transform or update.is_updated_shading):
+            LIVE.edits += 1
+            return
+
+
+@bpy.app.handlers.persistent
+def _on_undo(*_):
+    LIVE.edits += 1
 
 
 # --- The helper: runs in the second Blender.
@@ -992,7 +1225,7 @@ class Helper:
                     self.scene = None
                     answer = {}
                 else:
-                    answer = self.render(job)
+                    answer = self.live(job) if job["do"] == "live" else self.render(job)
             except Exception as error:
                 traceback.print_exc()
                 answer = {"error": str(error)}
@@ -1000,7 +1233,10 @@ class Helper:
 
     def _say(self, answer):
         # On a line of its own, whatever Blender printed last.
-        print("\n" + json.dumps({"ok": 1, **answer} if "progress" not in answer and "error" not in answer else answer), flush=True)
+        try:
+            print("\n" + json.dumps({"ok": 1, **answer} if "progress" not in answer and "error" not in answer else answer), flush=True)
+        except OSError:
+            os._exit(1)  # The Blender that asked is gone, perhaps halfway through a render.
 
     def _stats(self, text, *_):
         found = re.search(r"(\d+) ?/ ?(\d+)", text if isinstance(text, str) else "")
@@ -1045,11 +1281,76 @@ class Helper:
         self.camera = bpy.data.objects.new("Swirrel eye", bpy.data.cameras.new("Swirrel eye"))
         self.added = []
         self.switches = [(m, m.camera) for m in scene.timeline_markers if m.camera]
+        self.see_through, self.raytracing = render.film_transparent, getattr(scene.eevee, "use_raytracing", False)
+        self.bounces = scene.cycles.max_bounces
 
     def render(self, job):
+        """A finished frame, in all its parts."""
         if "open" in job:
             self.open(job)
-        scene, plan = self.scene, job.get("plan")
+        plan, folder = job.get("plan"), job["folder"]
+        layer = self.stage(job, plan)
+        made = {"picture": os.path.join(folder, "picture.exr")}
+        self.shoot(made["picture"], job["size"], job["crop"], watched=True)
+        if plan:
+            with self.quickly(layer):
+                made["depth"] = os.path.join(folder, "depth.exr")
+                self.shoot(made["depth"], [n * FINER for n in job["size"]], [n * FINER for n in job["crop"]])
+                made.update(self.surroundings(plan, folder))
+        return made
+
+    def live(self, job):
+        """A picture for the viewport. What does not hang on where it looks from is kept."""
+        scene, folder = self.scene, job["folder"]
+        if "open" in job:
+            self.open(job)
+            scene = self.scene
+            scene.render.use_border = scene.render.use_motion_blur = False
+            scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
+            # The viewport shows what is switched on there, not what is switched on for F12.
+            for collection in scene.collection.children_recursive:
+                collection.hide_render = False
+            self.view = bpy.data.objects.new("Swirrel view", bpy.data.cameras.new("Swirrel view"))
+            scene.collection.objects.link(self.view)
+        layer = scene.view_layers[job["layer"]]
+        if "plan" in job:
+            shown = set(job["shown"])
+            for item in scene.objects:
+                item.hide_render = item.name not in shown
+            self.stage(job, job["plan"])
+            self.kept = {}
+            if job["plan"]:
+                with self.quickly(layer):
+                    self.kept = self.surroundings(job["plan"], folder)
+        self.look(job["view"])
+        made = {"picture": os.path.join(folder, "picture.exr"), **self.kept}
+        with self.quickly(layer):
+            if job["sharp"]:
+                made["depth"] = os.path.join(folder, "depth.exr")
+                self.shoot(made["depth"], [n * FINER for n in job["size"]])
+            with _Changed() as change:
+                change(scene.render, film_transparent=self.see_through)
+                change(scene.cycles, samples=job["samples"], use_denoising=True, max_bounces=self.bounces)
+                change(scene.eevee, taa_render_samples=job["samples"], use_raytracing=self.raytracing)
+                self.shoot(made["picture"], job["size"])
+        return {"depth": made["picture"], **made}
+
+    def look(self, view):
+        """Points the live camera the way the viewport looks."""
+        camera, scene = self.view.data, self.scene
+        self.view.matrix_world = Matrix(view["matrix"])
+        camera.sensor_fit = "HORIZONTAL"
+        camera.clip_start, camera.clip_end = view["ends"]
+        camera.shift_x, camera.shift_y = view["shift"]
+        if view["flat"]:
+            camera.type, camera.ortho_scale = "ORTHO", 2 * view["wide"]
+        else:
+            camera.type, camera.angle = "PERSP", 2 * math.atan(view["wide"])
+        scene.camera = self.view
+
+    def stage(self, job, plan):
+        """Sets the scene to a frame, with the fluid's light and shadow in it."""
+        scene = self.scene
         for item in self.added:
             data = item.data
             bpy.data.objects.remove(item)
@@ -1057,45 +1358,39 @@ class Helper:
         self.added = []
         for layer in scene.view_layers:
             layer.use = layer.name == job["layer"]
-        layer = scene.view_layers[job["layer"]]
         # Markers can switch the camera. Once they have, they must not switch it back from Swirrel's own.
         for marker, camera in self.switches:
             marker.camera = camera
         scene.frame_set(job["frame"], subframe=job["subframe"])
         for marker, _ in self.switches:
             marker.camera = None
-        folder = job["folder"]
-        made = {"picture": os.path.join(folder, "picture.exr")}
-        if plan is None:
-            self.shoot(made["picture"], job["size"], job["crop"])
-            return made
-        if self.camera.name not in scene.collection.objects:
-            scene.collection.objects.link(self.camera)
-        centre = self.clear_place(layer.depsgraph, Vector(plan["centre"]), plan["radius"])
-        sheets = [self.sheets(s) for s in plan["sheets"]]
-        for flame in plan["fire"]:
-            self.flame(flame, sheets)
+        if plan:
+            if self.camera.name not in scene.collection.objects:
+                scene.collection.objects.link(self.camera)
+            self.centre = self.clear_place(scene.view_layers[job["layer"]].depsgraph, Vector(plan["centre"]), plan["radius"])
+            sheets = [self.sheets(s) for s in plan["sheets"]]
+            for flame in plan["fire"]:
+                self.flame(flame, sheets)
+        return scene.view_layers[job["layer"]]
 
-        self.shoot(made["picture"], job["size"], job["crop"], watched=True)
-        with self.quickly(layer):
-            made["depth"] = os.path.join(folder, "depth.exr")
-            self.shoot(made["depth"], [n * FINER for n in job["size"]], [n * FINER for n in job["crop"]])
-            view = scene.camera
-            scene.camera = self.camera
-            try:
-                made["lamp_depths"] = []
-                for i, eye in enumerate(plan["lamp_eyes"]):
-                    path = eye and os.path.join(folder, f"lamp_{i}.exr")
-                    if eye:
-                        self.aim(eye, plan["radius"])
-                        self.shoot(path, [1024, 512] if eye["lens"] == "round" else [512, 512])
-                    made["lamp_depths"].append(path)
-                with self.softly():
-                    made["around"] = {"file": os.path.join(folder, "around.exr"), "place": list(centre)}
-                    self.aim({"lens": "round", "place": centre, "right": (1, 0, 0), "up": (0, 0, 1), "forward": (0, 1, 0)}, plan["radius"])
-                    self.shoot(made["around"]["file"], [512, 256])
-            finally:
-                scene.camera = view
+    def surroundings(self, plan, folder):
+        """What the fluid needs to know besides the picture: depth from every lamp, and the view all around."""
+        scene, view = self.scene, self.scene.camera
+        scene.camera = self.camera
+        made = {"lamp_depths": []}
+        try:
+            for i, eye in enumerate(plan["lamp_eyes"]):
+                path = eye and os.path.join(folder, f"lamp_{i}.exr")
+                if eye:
+                    self.aim(eye, plan["radius"])
+                    self.shoot(path, [1024, 512] if eye["lens"] == "round" else [512, 512])
+                made["lamp_depths"].append(path)
+            with self.softly():
+                made["around"] = {"file": os.path.join(folder, "around.exr"), "place": list(self.centre)}
+                self.aim({"lens": "round", "place": self.centre, "right": (1, 0, 0), "up": (0, 0, 1), "forward": (0, 1, 0)}, plan["radius"])
+                self.shoot(made["around"]["file"], [512, 256])
+        finally:
+            scene.camera = view
         return made
 
     def shoot(self, path, size, crop=None, watched=False):
@@ -1284,17 +1579,22 @@ class SwirrelSceneSettings(bpy.types.PropertyGroup):
         update=lambda self, context: share_panels())
 
 
+def _look_changed(look, context):
+    # Blender does not notice changes to an add-on's own settings.
+    look.id_data.update_tag()
+
+
 class SwirrelLook(bpy.types.PropertyGroup):
     """How Swirrel draws a fluid. Starts as it was in Swirrel."""
 
     ready: bpy.props.BoolProperty(options={"HIDDEN"})
-    color: bpy.props.FloatVectorProperty(name="Color", subtype="COLOR", size=3, min=0, max=1, default=(0.8, 0.8, 0.8))
-    density: bpy.props.FloatProperty(name="Density", description="How thick the smoke looks", min=0, soft_max=50, default=12)
-    anisotropy: bpy.props.FloatProperty(name="Anisotropy", description="Above 0, smoke glows brightest with the light behind it", min=-0.9, max=0.9, default=0.2)
-    flame: bpy.props.FloatProperty(name="Flame Brightness", min=0, soft_max=20, default=3)
-    kelvin: bpy.props.FloatProperty(name="Flame Temperature", description="Low is red, high is white and blue", min=500, soft_max=6000, max=12000, default=1500)
-    clarity: bpy.props.FloatProperty(name="Clarity", description="How far you can see into the liquid", min=0.01, soft_max=10, default=1.5, subtype="DISTANCE")
-    ior: bpy.props.FloatProperty(name="IOR", description="How strongly the liquid bends light. Water is 1.33", min=1, max=3, default=1.33)
+    color: bpy.props.FloatVectorProperty(name="Color", subtype="COLOR", size=3, min=0, max=1, default=(0.8, 0.8, 0.8), update=_look_changed)
+    density: bpy.props.FloatProperty(name="Density", description="How thick the smoke looks", min=0, soft_max=50, default=12, update=_look_changed)
+    anisotropy: bpy.props.FloatProperty(name="Anisotropy", description="Above 0, smoke glows brightest with the light behind it", min=-0.9, max=0.9, default=0.2, update=_look_changed)
+    flame: bpy.props.FloatProperty(name="Flame Brightness", min=0, soft_max=20, default=3, update=_look_changed)
+    kelvin: bpy.props.FloatProperty(name="Flame Temperature", description="Low is red, high is white and blue", min=500, soft_max=6000, max=12000, default=1500, update=_look_changed)
+    clarity: bpy.props.FloatProperty(name="Clarity", description="How far you can see into the liquid", min=0.01, soft_max=10, default=1.5, subtype="DISTANCE", update=_look_changed)
+    ior: bpy.props.FloatProperty(name="IOR", description="How strongly the liquid bends light. Water is 1.33", min=1, max=3, default=1.33, update=_look_changed)
 
     def fill(self, info):
         for name, value in info["look"].items():
@@ -1310,6 +1610,7 @@ def _on_load(*_):
         info = None if volume.swirrel.ready or not volume.is_editable else manifest_of(volume)
         if info:
             volume.swirrel.fill(info)
+    LIVE.edits += 1
     share_panels()
 
 
@@ -1384,6 +1685,7 @@ CLASSES = (
 HANDLERS = (
     (bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.render_init, _on_render_start),
     (bpy.app.handlers.render_complete, _on_render_end), (bpy.app.handlers.render_cancel, _on_render_end),
+    (bpy.app.handlers.depsgraph_update_post, _on_edit), (bpy.app.handlers.undo_post, _on_undo), (bpy.app.handlers.redo_post, _on_undo),
 )
 
 
@@ -1407,6 +1709,7 @@ def unregister():
     if bpy.app.timers.is_registered(_on_load):
         bpy.app.timers.unregister(_on_load)
     SESSION.close()
+    LIVE.close()
     share_panels(on=False)
     for when, what in HANDLERS:
         when.remove(what)
