@@ -1136,12 +1136,33 @@ class Helper:
         scene = self.scene
         with _Changed() as change:
             change(scene.render, film_transparent=False)
-            change(scene.cycles, samples=32, max_bounces=4)
+            change(scene.cycles, samples=32, max_bounces=4, use_denoising=True)
             change(scene.eevee, taa_render_samples=8)
             if not hasattr(self.camera.data, "panorama_type"):
                 # Older versions of EEVEE cannot look all around.
                 change(scene.render, engine="CYCLES")
+            with self.unseen_sky():
+                yield
+
+    @contextlib.contextmanager
+    def unseen_sky(self):
+        """Many scenes show the camera a plain backdrop and everything else the real sky. Water needs the real one."""
+        world = self.scene.world
+        tree = world.node_tree if world else None
+        cut = []
+        for link in list(tree.links) if tree else ():
+            if link.from_node.type == "LIGHT_PATH" and link.from_socket.identifier in {"Is Camera Ray", "Is Glossy Ray"}:
+                source, target = link.from_socket, link.to_socket
+                cut.append((source, target))
+                value = tree.nodes.new("ShaderNodeValue")
+                value.outputs[0].default_value = source.identifier == "Is Glossy Ray"
+                tree.links.new(value.outputs[0], target)
+        try:
             yield
+        finally:
+            for source, target in cut:
+                tree.nodes.remove(target.links[0].from_node)
+                tree.links.new(source, target)
 
     def aim(self, eye, radius):
         camera, lens = self.camera.data, eye["lens"]

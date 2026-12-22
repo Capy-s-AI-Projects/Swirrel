@@ -186,7 +186,9 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, first: bool) -> Seen {
     // Follow the ray across the picture until it passes behind what the camera saw there.
     var step = S.h;
     var t = 0.0;
-    var before = false;
+    // A ray that starts on a surface, such as where water rests on the ground, counts as in front of it.
+    let start = project(V.camera, ro);
+    var before = start.z > 0.0 && inside(start.xy) && start.z - depth_at(start.xy) < 1.5 * S.h * V.scale;
     for (var i = 0; i < 44; i++) {
         let next = t + step;
         let p = project(V.camera, ro + rd * next);
