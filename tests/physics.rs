@@ -248,3 +248,42 @@ fn moving_objects_carry_the_fluid_along() {
     assert!(smoke[at[0] + d[0] * (at[1] + d[1] * at[2])][0].to_f32() > 0.3);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn full(v: &[[f16; 4]], d: [usize; 3], x: usize, y: usize, z: usize) -> bool {
+    v[x + d[0] * (y + d[1] * z)][3].to_f32() > 0.5
+}
+
+/// Falling water once thinned out below the surface level and vanished halfway down.
+#[test]
+fn a_thin_curtain_of_water_stays_visible() {
+    let mut run = Run::new(preset("Fountain", 64.0));
+    let d = run.r.sim.field().dims.map(|n| n as usize);
+    let v = run.to(40);
+    // Look outwards from the jet in every direction, at heights between the pool and the crown.
+    for part in [0.35, 0.45, 0.55, 0.65] {
+        let z = (d[2] as f32 * part) as usize;
+        let found = (0..64).filter(|i| {
+            let (sin, cos) = (*i as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+            let at = |r: usize| [d[0] as f32 * 0.5 + cos * r as f32, d[1] as f32 * 0.5 + sin * r as f32].map(|c| c as usize);
+            (d[0] / 8..d[0] / 2).map(at).any(|[x, y]| full(&v, d, x, y, z))
+        });
+        let share = found.count() as f32 / 64.0;
+        println!("at {part} of the height, water in {:.0}% of directions", share * 100.0);
+        assert!(share > 0.85, "{part}: {share}");
+    }
+}
+
+/// The jet once stopped for good as soon as the pool covered the nozzle.
+#[test]
+fn a_fountain_keeps_running_under_its_own_pool() {
+    let mut run = Run::new(preset("Fountain", 48.0));
+    let d = run.r.sim.field().dims.map(|n| n as usize);
+    let c = d[0] / 2;
+    for frame in [80, 100, 120] {
+        let v = run.to(frame);
+        let top = (0..d[2]).rev().find(|&z| (c - 8..c + 8).any(|x| (c - 8..c + 8).any(|y| full(&v, d, x, y, z)))).unwrap();
+        let top = top as f32 / d[2] as f32;
+        println!("frame {frame}: the jet reaches {top:.2} of the height");
+        assert!(top > 0.6, "{top}");
+    }
+}

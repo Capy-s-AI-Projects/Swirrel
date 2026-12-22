@@ -43,7 +43,8 @@ pub fn neighbour(g: &Graph, selected: &BTreeSet<NodeId>, frame: u32, forward: bo
 pub struct Show<'a> {
     pub frame: u32,
     pub last: u32,
-    pub cached: &'a [(u32, u32)],
+    /// Frames up to this one can be shown at once. 0 for none.
+    pub ready: u32,
     pub selected: &'a BTreeSet<NodeId>,
 }
 
@@ -69,8 +70,8 @@ impl Timeline {
             }
             p.text(pos2(at, ruler.center().y), Align2::CENTER_CENTER, f, FontId::proportional(10.5), theme::MUTED);
         }
-        for (a, b) in s.cached {
-            let bar = Rect::from_x_y_ranges(x(*a as f32 - 0.5).max(area.left())..=x(*b as f32 + 0.5).min(area.right()), rect.bottom() - 3.0..=rect.bottom());
+        if s.ready > 0 {
+            let bar = Rect::from_x_y_ranges(area.left()..=x(s.ready as f32 + 0.5).min(area.right()), rect.bottom() - 3.0..=rect.bottom());
             p.rect_filled(bar, 0.0, theme::ACCENT.gamma_multiply(0.55));
         }
 

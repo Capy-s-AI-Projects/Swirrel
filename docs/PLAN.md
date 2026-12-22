@@ -28,7 +28,9 @@ liquid (LiquiGen's territory) in one small native app, with a one-click route in
 expansion), buoyancy, vorticity confinement, curl-noise turbulence, colliders, open or closed walls.
 
 **Liquid.** APIC/FLIP particles with fixed-point atomic transfers, the same pressure solver with a
-free surface, density correction to stop volume loss, and a smoothed surface field.
+free surface, density correction to stop volume loss, and a smoothed surface field. The surface is
+measured against the fullest liquid nearby, so thin sheets and spray stay visible. Taps keep pushing
+when they are under the surface. The renderer follows light through up to five sheets.
 
 **Pressure.** Geometric multigrid with red-black Gauss-Seidel smoothing, shared by both.
 
@@ -60,7 +62,9 @@ drags the fluid along.
 
 ## Timeline
 
-Finished frames stay on the GPU, up to 2 GB. An edit only discards the frames it can affect, which is
+Finished frames stay on the GPU, packed to 1 byte a cell for liquid and 4 for gas, up to 2 GB. When a run
+needs more, every other frame is let go, so all of it stays playable and scrubbing never starts the
+simulation over. An edit only discards the frames it can affect, which is
 found by comparing what the two graphs evaluate to. Stepping and scrubbing show what an export would.
 
 ## Pictures and video

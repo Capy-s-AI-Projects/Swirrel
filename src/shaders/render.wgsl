@@ -280,7 +280,9 @@ fn fill_normal(x: vec3<f32>) -> vec3<f32> {
 // First place along the ray where fill crosses to the wanted side.
 fn cross_surface(ro: vec3<f32>, rd: vec3<f32>, t0: f32, t1: f32, enter: bool) -> f32 {
     let side = select(-1.0, 1.0, enter);
-    let step = S.h * 0.8;
+    // Stride where the answer is far off, and tread finely near a surface so thin sheets are not missed.
+    let long = S.h * 0.8;
+    var step = long;
     var t = t0;
     for (var i = 0; i < 1024; i++) {
         if (t >= t1) { break; }
@@ -289,7 +291,8 @@ fn cross_surface(ro: vec3<f32>, rd: vec3<f32>, t0: f32, t1: f32, enter: bool) ->
             let gap = skip_empty(x, rd);
             if (gap > 0.0) { t += gap; continue; }
         }
-        if (fill(x) * side > 0.0) {
+        let f = fill(x) * side;
+        if (f > 0.0) {
             var a = max(t - step, t0); var b = t;
             for (var k = 0; k < 6; k++) {
                 let m = 0.5 * (a + b);
@@ -297,6 +300,7 @@ fn cross_surface(ro: vec3<f32>, rd: vec3<f32>, t0: f32, t1: f32, enter: bool) ->
             }
             return b;
         }
+        step = select(long * 0.5, long, f < -0.47);
         t += step;
     }
     return 1e6;
@@ -310,46 +314,64 @@ fn face_normal(x: vec3<f32>) -> vec3<f32> {
     return vec3(0.0, 0.0, sign(u.z));
 }
 
+// Light passes through several sheets, one after another.
+const LAYERS: i32 = 5;
+
 @compute @workgroup_size(8, 8)
 fn liquid_image(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy >= V.size)) { return; }
-    let rd = view_ray(id.xy);
-    let back = scene(V.eye, rd, true, false);
-    var c = back.color;
-    let span = domain_span(V.eye, rd);
-    if (span.y > span.x) {
+    var ro = V.eye;
+    var rd = view_ray(id.xy);
+    var c = vec3(0.0);
+    // How much of what lies further on still reaches the eye.
+    var seen = vec3(1.0);
+    let f0 = pow((V.ior - 1.0) / (V.ior + 1.0), 2.0);
+    for (var layer = 0; layer <= LAYERS; layer++) {
+        let back = scene(ro, rd, layer == 0, false);
+        let span = domain_span(ro, rd);
         let t0 = span.x + 0.001 * S.h;
-        let t = cross_surface(V.eye, rd, t0, min(span.y, back.t), true);
-        if (t < back.t) {
-            let x = V.eye + rd * t;
-            var n = fill_normal(x);
-            if (t <= t0 + 0.02 * S.h && span.x > 0.0) { n = face_normal(x); }
-            if (dot(n, rd) > 0.0) { n = normalize(n - 1.01 * dot(n, rd) * rd); }
-            let f0 = pow((V.ior - 1.0) / (V.ior + 1.0), 2.0);
-            let fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
-            let mirror = scene(x + n * S.h, reflect(rd, n), false, false).color;
+        var t = 1e6;
+        if (span.y > span.x && layer < LAYERS) { t = cross_surface(ro, rd, t0, min(span.y, back.t), true); }
+        if (t >= back.t) { c += seen * back.color; break; }
 
-            var dir = refract(rd, n, 1.0 / V.ior);
-            let inside = domain_span(x, dir);
-            let blocked = scene(x, dir, false, false);
-            let leave = min(cross_surface(x, dir, S.h, inside.y, false), max(inside.y, 0.0));
-            var depth = min(leave, blocked.t);
-            var behind = blocked.color;
-            if (leave < blocked.t) {
-                let y = x + dir * leave;
-                var m = -fill_normal(y);
-                if (leave >= inside.y - S.h) { m = -face_normal(y); }
-                var through = refract(dir, m, V.ior);
-                // Liquid touches the ground with no air between, so nothing bends or bounces there.
-                if (y.z < S.origin.z + 0.5 * S.h) { through = dir; }
-                else if (dot(through, through) == 0.0) { through = reflect(dir, m); }
-                behind = scene(y, through, false, false).color;
-            }
-            let tint = exp(-depth / max(V.clarity, 0.01) * (1.05 - V.color) * 2.0);
-            // Light scattered back from inside deep liquid.
-            let body = V.color * (V.sun / PI * 0.25 + V.ambient * 0.3) * (1.0 - exp(-depth / max(V.clarity, 0.01) * 0.5));
-            c = mix(behind * tint + body * 0.5, mirror, clamp(fresnel, 0.0, 1.0));
+        let x = ro + rd * t;
+        var n = fill_normal(x);
+        if (t <= t0 + 0.02 * S.h && span.x > 0.0) { n = face_normal(x); }
+        if (dot(n, rd) > 0.0) { n = normalize(n - 1.01 * dot(n, rd) * rd); }
+        let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - max(dot(-rd, n), 0.0), 5.0), 0.0, 1.0);
+        if (max(seen.x, max(seen.y, seen.z)) * fresnel > 0.004) {
+            c += seen * fresnel * scene(x + n * S.h, reflect(rd, n), false, false).color;
         }
+
+        let dir = refract(rd, n, 1.0 / V.ior);
+        let inside = domain_span(x, dir);
+        let blocked = scene(x, dir, false, false);
+        let leave = min(cross_surface(x, dir, 0.1 * S.h, inside.y, false), max(inside.y, 0.0));
+        let depth = min(leave, blocked.t);
+        let tint = exp(-depth / max(V.clarity, 0.01) * (1.05 - V.color) * 2.0);
+        // Light scattered back from inside deep liquid.
+        let body = V.color * (V.sun / PI * 0.25 + V.ambient * 0.3) * (1.0 - exp(-depth / max(V.clarity, 0.01) * 0.5));
+        c += seen * (1.0 - fresnel) * body * 0.5;
+        seen *= (1.0 - fresnel) * tint;
+        if (leave >= blocked.t) { c += seen * blocked.color; break; }
+
+        let y = x + dir * leave;
+        // Liquid touches the ground with no air between, so nothing bends or bounces there.
+        if (y.z < S.origin.z + 0.5 * S.h) { c += seen * scene(y, dir, false, false).color; break; }
+        var m = -fill_normal(y);
+        if (leave >= inside.y - S.h) { m = -face_normal(y); }
+        if (dot(m, dir) > 0.0) { m = normalize(m - 1.01 * dot(m, dir) * dir); }
+        // The two faces of a thin sheet are almost parallel, so light leaves the way it came. The faces
+        // found here are rougher than that, and bending by them alone would look like frosted glass.
+        let thin = 0.6 * (1.0 - smoothstep(S.h, 4.0 * S.h, depth));
+        var through = refract(dir, m, V.ior);
+        if (dot(through, through) == 0.0) {
+            if (thin <= 0.0) { c += seen * scene(y, reflect(dir, m), false, false).color; break; }
+            through = rd;
+        }
+        through = normalize(mix(through, rd, thin));
+        ro = y + through * 0.25 * S.h;
+        rd = through;
     }
     textureStore(image, id.xy, finish(c));
 }

@@ -428,7 +428,7 @@ impl App {
             self.view.open_menu(ctx);
         }
         if key(none, Key::Space) {
-            self.playing = !self.playing;
+            self.toggle_play();
         }
         for (forward, k) in [(false, Key::ArrowLeft), (true, Key::ArrowRight)] {
             if key(shift, k) {
@@ -514,6 +514,26 @@ impl App {
         self.playhead = frame.clamp(1, self.project.frames);
     }
 
+    /// Whether the picture is changing by itself: playing, or simulating towards the playhead.
+    fn moving(&self) -> bool {
+        self.playing || (self.shown != self.playhead && self.runner.is_some() && self.problem.is_none())
+    }
+
+    fn toggle_play(&mut self) {
+        if self.moving() {
+            // Stop at what is on screen, even when it was still on its way somewhere.
+            self.playing = false;
+            if self.shown > 0 {
+                self.playhead = self.shown;
+            }
+        } else {
+            self.playing = true;
+            if self.playhead >= self.project.frames && !self.settings.looping {
+                self.playhead = 1;
+            }
+        }
+    }
+
     fn step(&mut self, forward: bool) {
         self.seek(if forward { self.playhead + 1 } else { self.playhead.saturating_sub(1) });
     }
@@ -584,7 +604,7 @@ impl App {
         let head = self.runner.as_ref().map_or(0, |r| r.frame);
         let mut edited = false;
         if self.given.0 != self.project.graph || self.given.1 != fps {
-            let first = if self.given.1 != fps { Some(1) } else { self.given.0.first_change(&self.project.graph, fps, head.max(self.cache.last())) };
+            let first = if self.given.1 != fps { Some(1) } else { self.given.0.first_change(&self.project.graph, fps, head.max(self.cache.reach())) };
             // A change further on than anything simulated so far still has to be noticed below.
             edited = first.is_some() || self.given.0.physics() != self.project.graph.physics();
             self.given = (self.project.graph.clone(), fps);
@@ -612,7 +632,7 @@ impl App {
                     self.playhead += 1;
                 } else if self.settings.looping {
                     self.playhead = 1;
-                    self.restart = !self.cache.complete(last);
+                    self.restart = self.cache.reach() < last;
                 } else {
                     self.playing = false;
                 }
@@ -703,7 +723,7 @@ impl App {
 
     fn draw(&mut self, frame: &eframe::Frame, points: egui::Vec2, pixels_per_point: f32) {
         let (Some(r), Some(scene)) = (&self.runner, &self.scene) else { return };
-        let scale = if self.playing { self.quality.scale } else { 1.0 };
+        let scale = if self.moving() { self.quality.scale } else { 1.0 };
         let size = [points.x, points.y].map(|p| (p * pixels_per_point * scale).round().max(8.0) as u32);
         let state = (self.project.camera, scene.look, self.shown, size);
         if self.drawn == Some(state) {
@@ -719,7 +739,7 @@ impl App {
                 self.texture,
             );
         }
-        let kept = if self.shown == r.frame { None } else { self.cache.get(self.shown) };
+        let kept = if self.shown == r.frame { None } else { self.cache.open(&self.gpu, self.shown) };
         self.renderer.draw_frame(&self.gpu, &r.shared, &r.sim, kept, &self.project.camera, &scene.look);
         self.drawn = Some(state);
     }
@@ -818,8 +838,8 @@ impl App {
             if button(ui, Icon::Back, "Back one frame (Left)") {
                 self.step(false);
             }
-            if button(ui, if self.playing { Icon::Pause } else { Icon::Play }, "Play or pause (Space)") {
-                self.playing = !self.playing;
+            if button(ui, if self.moving() { Icon::Pause } else { Icon::Play }, "Play or pause (Space)") {
+                self.toggle_play();
             }
             if button(ui, Icon::Forward, "Forward one frame (Right)") {
                 self.step(true);
@@ -850,6 +870,8 @@ impl App {
                     }
                     if self.shown != self.playhead {
                         text += &format!("   Simulating frame {}", self.shown);
+                    } else if let Some(k) = self.cache.kept(self.shown).filter(|k| !self.playing && *k != self.shown && r.frame != self.shown) {
+                        text += &format!("   Showing frame {k}, the nearest one kept");
                     } else if self.playing {
                         text += &format!("   {:.0} fps", self.speed);
                     }
@@ -924,7 +946,7 @@ impl App {
         let (Some(r), Some(scene)) = (&self.runner, &self.scene) else { return };
         let to = &self.settings.export_to;
         let path = crate::export::fresh_dir(to, &format!("{}_{:04}.png", crate::export::safe_name(&self.name()), self.shown));
-        let kept = if self.shown == r.frame { None } else { self.cache.get(self.shown) };
+        let kept = if self.shown == r.frame { None } else { self.cache.open(&self.gpu, self.shown) };
         let made = std::fs::create_dir_all(to).map_err(Into::into).and_then(|()| {
             film::picture(&self.gpu, &path, self.settings.size, |view| {
                 view.draw_frame(&self.gpu, &r.shared, &r.sim, kept, &self.project.camera, &scene.look);
@@ -1207,8 +1229,7 @@ impl eframe::App for App {
             });
         }
         Panel::bottom("timeline").exact_size(46.0).frame(Frame::new()).show(ui, |ui| {
-            let cached = self.cache.runs();
-            let show = timeline::Show { frame: self.playhead, last: self.project.frames, cached: &cached, selected: &self.view.selected };
+            let show = timeline::Show { frame: self.playhead, last: self.project.frames, ready: self.cache.reach(), selected: &self.view.selected };
             if let Some(f) = self.timeline.show(ui, &mut self.project.graph, show) {
                 self.seek(f);
             }

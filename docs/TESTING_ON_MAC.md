@@ -31,6 +31,8 @@ Building it yourself with `cargo run --release` avoids this entirely.
 - [ ] **Keyframes.** Select a shape, press I over the viewport, step to a later frame, press G then X, move
       and click. Play: the shape should travel and the fluid follow.
 - [ ] **Stepping.** Left and Right move one frame at a time. Scrub along the orange bar.
+- [ ] **Long liquid runs.** Let Fountain play to the end. Then scrub anywhere, press play, and press pause:
+      each should respond at once.
 - [ ] **File dialogs.** Save, close, reopen. Change something and press Cmd+Q: it should offer to save.
 - [ ] **Blender.** Press Cmd+E, set 40 frames, choose **Export and open**. Blender should open with
       everything in place. Switch the viewport to Rendered and play.

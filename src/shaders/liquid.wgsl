@@ -189,6 +189,19 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
         v.z -= S.params[0].x * S.dt;
         if (S.force_count > 0u) { v += S.dt * forces_at(to_world(vec3<f32>(id) + 0.5), v); }
     }
+    // A tap keeps pushing when it is under the surface, where there is no room to add liquid.
+    if (S.emitter_count > 0u) {
+        for (var a = 0; a < 3; a++) {
+            if (known[a] == 0.0) { continue; }
+            let world = to_world(vec3<f32>(id) + 0.5 - 0.5 * axis(a));
+            for (var i = 0u; i < S.emitter_count; i++) {
+                let e = S.emitters[i];
+                if (e.vel[a] == 0.0 || shape_sdf(e.shape, world) > 0.0) { continue; }
+                let want = e.vel[a] + shape_velocity(e.shape, world)[a];
+                v[a] = select(min(v[a], want), max(v[a], want), e.vel[a] > 0.0);
+            }
+        }
+    }
     for (var a = 0; a < 3; a++) {
         let lo = c - vec3<i32>(axis(a));
         if (kind(c) == SOLID || kind(lo) == SOLID) {
@@ -391,12 +404,41 @@ fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out, id, s / 8.0);
 }
 
-// Velocity was weighted by fill for smoothing. Undo that.
+// The fullest point in and just around each simulation cell. Reuses the splatting buffer.
+@compute @workgroup_size(4, 4, 4)
+fn crest(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (any(id >= S.dims)) { return; }
+    var m = 0.0;
+    if (textureLoad(near, id / TILE, 0).w > 0.0) {
+        let n = vec3<i32>(S.dims * counter.detail);
+        let k = i32(counter.detail) + 2;
+        for (var i = 0; i < k * k * k; i++) {
+            let c = vec3<i32>(id * counter.detail) + vec3(i % k, (i / k) % k, i / (k * k)) - 1;
+            m = max(m, textureLoad(field_in, clamp(c, vec3(0), n - 1), 0).w);
+        }
+    }
+    atomicStore(&acc[at(id)], i32(m * 65536.0));
+}
+
+// Smoothing thins out falling sheets and spray until they miss the surface level, though the liquid is
+// still there. Measuring fill against the fullest point nearby keeps them, and leaves deep liquid alone.
+const FAINTEST: f32 = 0.15;
+
+// Velocity was weighted by fill for smoothing. That is undone here too.
 @compute @workgroup_size(4, 4, 4)
 fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
     if (textureLoad(near, id / (TILE * counter.detail), 0).w == 0.0) { textureStore(out, id, vec4(0.0)); return; }
     let s = textureLoad(field_in, id, 0);
-    textureStore(out, id, vec4(s.xyz / max(s.w, 0.01), s.w));
+    let g = (vec3<f32>(id) + 0.5) / f32(counter.detail) - 0.5;
+    let b = floor(g);
+    var m = 0.0;
+    for (var k = 0u; k < 8u; k++) {
+        let o = corner(k);
+        let c = vec3<u32>(clamp(vec3<i32>(b) + vec3<i32>(o), vec3(0), vec3<i32>(S.dims) - 1));
+        let w = mix(1.0 - (g - b), g - b, vec3<f32>(o));
+        m += w.x * w.y * w.z * f32(atomicLoad(&acc[at(c)])) / 65536.0;
+    }
+    textureStore(out, id, vec4(s.xyz / max(s.w, 0.01), min(s.w / max(m, FAINTEST), 1.0)));
 }
 
 var<workgroup> peak: atomic<u32>;

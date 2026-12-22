@@ -31,6 +31,7 @@ pub struct Liquid {
     splat: Stage,
     resolve: Stage,
     blur: [Stage; 2],
+    crest: Stage,
     finish: Stage,
     tiles: Vec<Stage>,
     fresh: bool,
@@ -103,7 +104,7 @@ impl Liquid {
             _ => unreachable!(),
         };
         let stage = |entry: &str, used: &[u32], textures: Option<(&Volume, &Volume)>, size: Size| {
-            let smooths = matches!(entry, "blur" | "finish");
+            let smooths = matches!(entry, "blur" | "crest" | "finish");
             let kernel = gpu.kernel(&m, entry);
             let mut e: Vec<_> = used.iter().map(|&b| (b, resource(b))).collect();
             if let Some((from, to)) = textures {
@@ -149,7 +150,14 @@ impl Liquid {
                 stage("blur", &[0, 3, 6], Some((&f[0], &f[1])), on(fine)),
                 stage("blur", &[0, 3, 6], Some((&f[1], &f[0])), on(fine)),
             ],
-            finish: stage("finish", &[6], Some((&f[1], &f[0])), on(fine)),
+            crest: {
+                let kernel = gpu.kernel(&m, "crest");
+                let mut e = [0, 6, 9].map(|b| (b, resource(b))).to_vec();
+                e.extend([(17, f[1].res()), (19, occ[1].res())]);
+                let bind = kernel.bind(gpu, &e);
+                Stage { kernel, bind, size: on(dims) }
+            },
+            finish: stage("finish", &[0, 6, 9], Some((&f[1], &f[0])), on(fine)),
             tiles: vec![
                 stage("tiles", &[6], Some((&f[0], &occ[0])), Size::Groups(tile_dims)),
                 stage("dilate", &[0], Some((&occ[0], &occ[1])), on(tile_dims)),
@@ -234,6 +242,7 @@ impl Liquid {
         for i in 0..self.params.smoothing.clamp(1, 8) * 2 - 1 {
             self.run(&mut enc, one(&self.blur[i as usize % 2]));
         }
+        self.run(&mut enc, one(&self.crest));
         self.run(&mut enc, one(&self.finish));
         gpu.lap(&mut enc, "surface smooth");
         gpu.submit(enc);
