@@ -1231,6 +1231,9 @@ class Helper:
         lamp.energy = most * 4 * math.pi
         lamp.color = [c / most for c in plan["color"]]
         lamp.shadow_soft_size = plan["radius"]
+        # EEVEE stops a lamp where it gets dim. Many small ones together are still bright there.
+        lamp.use_custom_distance = True
+        lamp.cutoff_distance = max(math.sqrt(most / 1e-5), 1)
         item = self.add("Swirrel fire", lamp)
         item.location = plan["place"]
         # The fire sits among its own smoke's sheets, and should shine past them.

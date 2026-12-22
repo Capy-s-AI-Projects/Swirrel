@@ -75,6 +75,37 @@ fn flame_colour(t: f32, kelvin: f32) -> Vec3 {
 /// Parts of the domain that each get a lamp. Fixed in place, so the light never jumps between frames.
 const FIRE_CELLS: [usize; 3] = [2, 2, 3];
 
+/// Blocks along the longest side, for working out how much light the smoke around a flame soaks up.
+const BLOCKS: u32 = 32;
+
+/// How much of the fire's light gets out through its own smoke, on average over all ways out.
+/// For blocks of `side` cells. Blocks without fire are left at 1.
+fn escaping(f: &Fluid, side: usize) -> ([usize; 3], Vec<f32>) {
+    let dims = f.dims.map(|n| n as usize);
+    let n = dims.map(|d| d.div_ceil(side));
+    let ways: Vec<Vec3> = (0..27).filter(|&k| k != 13).map(|k| (Vec3::new((k % 3) as f32, (k / 3 % 3) as f32, (k / 9) as f32) - 1.0).normalize()).collect();
+    let step = f.spec.voxel * side as f32;
+    let (low, high) = (f.origin, f.origin + f.size());
+    let one = |i: usize| {
+        let block = [i % n[0], i / n[0] % n[1], i / n[0] / n[1]];
+        let cells = |a: usize| block[a] * side..((block[a] + 1) * side).min(dims[a]);
+        if !cells(2).any(|z| cells(1).any(|y| cells(0).any(|x| f.values[x + dims[0] * (y + dims[1] * z)][3] > 1e-3))) {
+            return 1.0;
+        }
+        let from = low + (Vec3::from(block.map(|b| b as f32)) + 0.5) * step;
+        let through = |way: &Vec3| {
+            let (mut x, mut smoke) = (from + *way * step * 0.5, 0.0);
+            while x.cmpge(low).all() && x.cmple(high).all() {
+                smoke += f.at(x)[0] * step;
+                x += *way * step;
+            }
+            (-smoke * f.spec.look.density).exp()
+        };
+        ways.iter().map(through).sum::<f32>() / ways.len() as f32
+    };
+    (n, (0..n[0] * n[1] * n[2]).into_par_iter().map(one).collect())
+}
+
 /// Stands in for the light of the flames.
 pub fn fire(f: &Fluid) -> Vec<Fire> {
     if f.spec.liquid || f.spec.look.flame <= 0.0 {
@@ -82,19 +113,36 @@ pub fn fire(f: &Fluid) -> Vec<Fire> {
     }
     let [nx, ny, nz] = f.dims.map(|n| n as usize);
     let count = FIRE_CELLS.iter().product();
+    let side = f.dims.iter().max().unwrap().div_ceil(BLOCKS) as usize;
+    let (blocks, left) = escaping(f, side);
     // Per part: light in xyz, then where it comes from and how spread out it is, weighed by brightness.
     let empty = || vec![(Vec3::ZERO, DVec3::ZERO, 0.0f64, 0.0f64); count];
     let parts = (0..nz)
         .into_par_iter()
         .fold(empty, |mut parts, z| {
+            // Between the middles of eight neighbours, as pictures blend them. Thin flames would come out
+            // too bright and too yellow from the cells alone.
             for i in nx * ny * z..nx * ny * (z + 1) {
-                let v = f.values[i];
-                if v[3] <= 1e-3 {
+                let c = [i % nx, i / nx % ny, z];
+                let near: [[f32; 4]; 8] = std::array::from_fn(|k| {
+                    let n: [usize; 3] = std::array::from_fn(|a| (c[a] + (k >> a & 1)).min(f.dims[a] as usize - 1));
+                    f.values[n[0] + nx * (n[1] + ny * n[2])]
+                });
+                if near.iter().all(|v| v[3] <= 1e-3) {
                     continue;
                 }
-                let c = [i % nx, i / nx % ny, z];
-                let light = flame_colour(v[1], f.spec.look.kelvin) * v[3];
-                let x = f.origin + (Vec3::from(c.map(|c| c as f32)) + 0.5) * f.spec.voxel;
+                let mut light = Vec3::ZERO;
+                for spot in 0..8 {
+                    let (mut heat, mut flame) = (0.0, 0.0);
+                    for (k, v) in near.iter().enumerate() {
+                        let w: f32 = (0..3).map(|a| if (k ^ spot) >> a & 1 == 0 { 0.75 } else { 0.25 }).product();
+                        heat += w * v[1];
+                        flame += w * v[3];
+                    }
+                    light += flame_colour(heat, f.spec.look.kelvin) * flame / 8.0;
+                }
+                light *= left[c[0] / side + blocks[0] * (c[1] / side + blocks[1] * (c[2] / side))];
+                let x = f.origin + (Vec3::from(c.map(|c| c as f32)) + 1.0) * f.spec.voxel;
                 let w = light.element_sum() as f64;
                 let [a, b, d]: [usize; 3] = std::array::from_fn(|a| c[a] * FIRE_CELLS[a] / f.dims[a] as usize);
                 let p = &mut parts[a + FIRE_CELLS[0] * (b + FIRE_CELLS[1] * d)];
