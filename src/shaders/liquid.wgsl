@@ -412,7 +412,9 @@ fn crest(@builtin(global_invocation_id) id: vec3<u32>) {
     if (textureLoad(near, id / TILE, 0).w > 0.0) {
         let n = vec3<i32>(S.dims * counter.detail);
         let k = i32(counter.detail) + 2;
-        for (var i = 0; i < k * k * k; i++) {
+        // Deep liquid, which is most of it, needs only one look.
+        m = textureLoad(field_in, id * counter.detail, 0).w;
+        for (var i = 0; i < k * k * k && m < 0.98; i++) {
             let c = vec3<i32>(id * counter.detail) + vec3(i % k, (i / k) % k, i / (k * k)) - 1;
             m = max(m, textureLoad(field_in, clamp(c, vec3(0), n - 1), 0).w);
         }
@@ -429,6 +431,8 @@ const FAINTEST: f32 = 0.15;
 fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
     if (textureLoad(near, id / (TILE * counter.detail), 0).w == 0.0) { textureStore(out, id, vec4(0.0)); return; }
     let s = textureLoad(field_in, id, 0);
+    if (s.w < 0.001) { textureStore(out, id, vec4(0.0)); return; }
+    if (s.w > 0.98) { textureStore(out, id, vec4(s.xyz / s.w, s.w)); return; }
     let g = (vec3<f32>(id) + 0.5) / f32(counter.detail) - 0.5;
     let b = floor(g);
     var m = 0.0;

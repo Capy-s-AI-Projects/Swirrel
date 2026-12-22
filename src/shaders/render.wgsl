@@ -144,8 +144,6 @@ fn liquid_shadow(x0: vec3<f32>, dir: vec3<f32>) -> f32 {
     return 0.3 + 0.7 * exp(-depth / (6.0 * S.h));
 }
 
-struct Surface { color: vec3<f32>, t: f32 }
-
 fn shade(x: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, smoke: bool) -> vec3<f32> {
     let l = normalize(V.sun_dir);
     var sun = max(dot(n, l), 0.0);
@@ -156,23 +154,25 @@ fn shade(x: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, smoke: bool) -> vec3<f32
     return c;
 }
 
-// Ground and colliders. `flat_sky` keeps the backdrop plain behind the subject.
-fn scene(ro: vec3<f32>, rd: vec3<f32>, flat_sky: bool, smoke: bool) -> Surface {
-    var r = Surface(select(environment(rd), V.background, flat_sky), 1e6);
+// What a ray meets first of the ground and colliders. Lighting it costs far more than finding it, so
+// that is left to `look`, for the rays that turn out to need it.
+struct Seen { t: f32, n: vec3<f32>, albedo: vec3<f32>, fade: f32 }
+
+fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Seen {
+    var r = Seen(1e6, vec3(0.0, 0.0, 1.0), vec3(0.0), 0.0);
     // Just below the domain, so liquid resting on the bottom never fights with it.
     let floor = S.origin.z - 0.25 * S.h;
     if (V.ground > 0.5 && rd.z < -1e-4 && ro.z > floor) {
-        let t = (floor - ro.z) / rd.z;
-        let x = ro + rd * t;
+        r.t = (floor - ro.z) / rd.z;
+        let x = ro + rd * r.t;
         let size = max(extent().x, extent().y);
         let away = length(x.xy - S.origin.xy - extent().xy * 0.5) / size;
-        let fade = exp(-away * away * 0.25);
+        r.fade = exp(-away * away * 0.25);
         // Faint metre lines give a sense of scale.
-        let w = fwidth_at(t, rd.z);
+        let w = fwidth_at(r.t, rd.z);
         let g = abs(fract(x.xy + 0.5) - 0.5);
         let line = max(1.0 - g.x / w, 1.0 - g.y / w);
-        let albedo = V.background * 1.5 + vec3(0.015) + 0.018 * clamp(line, 0.0, 1.0);
-        r = Surface(mix(r.color, shade(x, vec3(0.0, 0.0, 1.0), albedo, smoke), fade), t);
+        r.albedo = V.background * 1.5 + vec3(0.015) + 0.018 * clamp(line, 0.0, 1.0);
     }
     if (S.collider_count > 0u) {
         var t = 0.0;
@@ -185,7 +185,7 @@ fn scene(ro: vec3<f32>, rd: vec3<f32>, flat_sky: bool, smoke: bool) -> Surface {
                     colliders_at(x + e.xyy).d - colliders_at(x - e.xyy).d,
                     colliders_at(x + e.yxy).d - colliders_at(x - e.yxy).d,
                     colliders_at(x + e.yyx).d - colliders_at(x - e.yyx).d));
-                r = Surface(shade(x, n, vec3(0.22), smoke), t);
+                r = Seen(t, n, vec3(0.22), 1.0);
                 break;
             }
             t += d * 0.9;
@@ -194,6 +194,15 @@ fn scene(ro: vec3<f32>, rd: vec3<f32>, flat_sky: bool, smoke: bool) -> Surface {
     }
     return r;
 }
+
+// The colour of a hit. `flat_sky` keeps the backdrop plain behind the subject.
+fn look(ro: vec3<f32>, rd: vec3<f32>, h: Seen, flat_sky: bool, smoke: bool) -> vec3<f32> {
+    var c = select(environment(rd), V.background, flat_sky);
+    if (h.fade > 0.002) { c = mix(c, shade(ro + rd * h.t, h.n, h.albedo, smoke), h.fade); }
+    return c;
+}
+
+fn scene(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> { return look(ro, rd, trace(ro, rd), false, false); }
 
 fn fwidth_at(t: f32, slope: f32) -> f32 {
     return max(t * V.tan_half * 2.0 / f32(V.size.y) / max(abs(slope), 0.05), 0.004) * 1.2;
@@ -234,7 +243,7 @@ fn skip_empty(x: vec3<f32>, rd: vec3<f32>) -> f32 {
 fn gas_image(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy >= V.size)) { return; }
     let rd = view_ray(id.xy);
-    let back = scene(V.eye, rd, true, true);
+    let back = trace(V.eye, rd);
     let span = domain_span(V.eye, rd);
     let end = min(span.y, back.t);
     var seen = 1.0;
@@ -264,7 +273,7 @@ fn gas_image(@builtin(global_invocation_id) id: vec3<u32>) {
             t += step;
         }
     }
-    textureStore(image, id.xy, finish(c + seen * back.color));
+    textureStore(image, id.xy, finish(c + seen * look(V.eye, rd, back, true, true)));
 }
 
 // --- Liquid: `field` holds velocity in xyz and fill in w; the surface is where fill = 0.5. ---
@@ -327,25 +336,25 @@ fn liquid_image(@builtin(global_invocation_id) id: vec3<u32>) {
     var seen = vec3(1.0);
     let f0 = pow((V.ior - 1.0) / (V.ior + 1.0), 2.0);
     for (var layer = 0; layer <= LAYERS; layer++) {
-        let back = scene(ro, rd, layer == 0, false);
+        let back = trace(ro, rd);
         let span = domain_span(ro, rd);
         let t0 = span.x + 0.001 * S.h;
         var t = 1e6;
         if (span.y > span.x && layer < LAYERS) { t = cross_surface(ro, rd, t0, min(span.y, back.t), true); }
-        if (t >= back.t) { c += seen * back.color; break; }
+        if (t >= back.t) { c += seen * look(ro, rd, back, layer == 0, false); break; }
 
         let x = ro + rd * t;
         var n = fill_normal(x);
         if (t <= t0 + 0.02 * S.h && span.x > 0.0) { n = face_normal(x); }
         if (dot(n, rd) > 0.0) { n = normalize(n - 1.01 * dot(n, rd) * rd); }
         let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - max(dot(-rd, n), 0.0), 5.0), 0.0, 1.0);
-        if (max(seen.x, max(seen.y, seen.z)) * fresnel > 0.004) {
-            c += seen * fresnel * scene(x + n * S.h, reflect(rd, n), false, false).color;
+        if (max(seen.x, max(seen.y, seen.z)) * fresnel > 0.01) {
+            c += seen * fresnel * scene(x + n * S.h, reflect(rd, n));
         }
 
         let dir = refract(rd, n, 1.0 / V.ior);
         let inside = domain_span(x, dir);
-        let blocked = scene(x, dir, false, false);
+        let blocked = trace(x, dir);
         let leave = min(cross_surface(x, dir, 0.1 * S.h, inside.y, false), max(inside.y, 0.0));
         let depth = min(leave, blocked.t);
         let tint = exp(-depth / max(V.clarity, 0.01) * (1.05 - V.color) * 2.0);
@@ -353,11 +362,12 @@ fn liquid_image(@builtin(global_invocation_id) id: vec3<u32>) {
         let body = V.color * (V.sun / PI * 0.25 + V.ambient * 0.3) * (1.0 - exp(-depth / max(V.clarity, 0.01) * 0.5));
         c += seen * (1.0 - fresnel) * body * 0.5;
         seen *= (1.0 - fresnel) * tint;
-        if (leave >= blocked.t) { c += seen * blocked.color; break; }
+        if (max(seen.x, max(seen.y, seen.z)) < 0.01) { break; }
+        if (leave >= blocked.t) { c += seen * look(x, dir, blocked, false, false); break; }
 
         let y = x + dir * leave;
         // Liquid touches the ground with no air between, so nothing bends or bounces there.
-        if (y.z < S.origin.z + 0.5 * S.h) { c += seen * scene(y, dir, false, false).color; break; }
+        if (y.z < S.origin.z + 0.5 * S.h) { c += seen * scene(y, dir); break; }
         var m = -fill_normal(y);
         if (leave >= inside.y - S.h) { m = -face_normal(y); }
         if (dot(m, dir) > 0.0) { m = normalize(m - 1.01 * dot(m, dir) * dir); }
@@ -366,7 +376,7 @@ fn liquid_image(@builtin(global_invocation_id) id: vec3<u32>) {
         let thin = 0.6 * (1.0 - smoothstep(S.h, 4.0 * S.h, depth));
         var through = refract(dir, m, V.ior);
         if (dot(through, through) == 0.0) {
-            if (thin <= 0.0) { c += seen * scene(y, reflect(dir, m), false, false).color; break; }
+            if (thin <= 0.0) { c += seen * scene(y, reflect(dir, m)); break; }
             through = rd;
         }
         through = normalize(mix(through, rd, thin));
