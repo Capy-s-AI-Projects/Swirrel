@@ -239,3 +239,126 @@ impl Service {
         images::write_raw(&d.out, &done, scene.picture.size)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::vdb;
+    use images::Image;
+
+    const N: usize = 32;
+
+    /// A ball of fluid 0.8 m wide in the middle of a 1 m box, written and read like any export.
+    fn ball(gpu: &Gpu, liquid: bool, matrix: DMat4) -> Fluid {
+        let voxel = 1.0 / N as f64;
+        // Liquid is stored twice as fine, with an empty ring around it.
+        let (n, cell, start) = if liquid { (2 * N + 2, voxel / 2.0, -voxel / 2.0) } else { (N, voxel, 0.0) };
+        let inside = |i: usize| {
+            let r = [i % n, i / n % n, i / n / n].map(|c| start + (c as f64 + 0.5) * cell - 0.5).iter().map(|x| x * x).sum::<f64>().sqrt();
+            (0.5 + (0.4 - r) / (2.0 * cell)).clamp(0.0, 1.0) as f32
+        };
+        let grid = |name| vdb::Grid { name, dims: [n; 3], voxel: cell, origin: [start; 3], data: vdb::Data::Float(&inside), threshold: 1e-3 };
+        let grids = if liquid { vec![grid("surface")] } else { vec![grid("density"), grid("temperature"), grid("flame")] };
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("swirrel-ball-{}-{count}.vdb", std::process::id()));
+        vdb::write(&file, &grids).unwrap();
+        let look = Look { color: Vec3::splat(0.8), density: 9.0, anisotropy: 0.2, flame: 3.0, kelvin: 1500.0, clarity: 1.0, ior: 1.33 };
+        let m = matrix.transpose().to_cols_array_2d();
+        let f = Fluid::open(gpu, FluidSpec { file: file.clone(), liquid, voxel: voxel as f32, size: Some(Vec3::ONE), matrix: m, look }).unwrap();
+        std::fs::remove_file(file).unwrap();
+        f
+    }
+
+    const SIZE: [u32; 2] = [48, 32];
+
+    /// Looks along Y from 3 m away at something `depth` metres off, with a striped picture behind.
+    fn shoot(gpu: &Gpu, fluids: &mut [Fluid], matrix: DMat4, depth: f32, alpha: f32) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let s = matrix.x_axis.length();
+        let picture: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1]).map(|i| [0.2, 0.3 + 0.1 * (i % 3) as f32, 0.7, alpha]).collect();
+        let sun = Lamp { kind: LampKind::Sun, place: DVec3::ZERO, dir: -DVec3::Z, color: Vec3::ONE, radius: 0.0, cone: None, shadow: false };
+        let axis = |a: DVec3| matrix.transform_vector3(a) / s;
+        let scene = paint::Scene {
+            camera: Eye {
+                lens: Lens::Perspective,
+                place: matrix.transform_point3(DVec3::new(0.5, -2.5, 0.5)),
+                right: axis(DVec3::X) * 0.3,
+                up: axis(DVec3::Z) * 0.2,
+                forward: axis(DVec3::Y),
+            },
+            picture: Image { size: SIZE, pixels: picture.clone() },
+            depth: Image { size: SIZE.map(|n| n * 2), pixels: vec![[depth * s as f32, 0.0, 0.0, 0.0]; (SIZE[0] * SIZE[1] * 4) as usize] },
+            around: None,
+            lamps: &[(Lamp { dir: axis(sun.dir), ..sun }, None)],
+            lamp_depths: vec![],
+            frame: 1,
+        };
+        (picture, paint::Painter::new(gpu).paint(gpu, fluids, &scene).unwrap())
+    }
+
+    fn at(p: &[[f32; 4]], x: u32, y: u32) -> [f32; 4] {
+        p[(y * SIZE[0] + x) as usize]
+    }
+
+    #[test]
+    fn fluid_sits_between_what_is_in_front_and_behind() {
+        let gpu = Gpu::headless().unwrap();
+        for liquid in [false, true] {
+            let mut fluids = [ball(&gpu, liquid, DMat4::IDENTITY)];
+            // Something right in front hides the fluid without a trace.
+            let (before, after) = shoot(&gpu, &mut fluids, DMat4::IDENTITY, 1.0, 1.0);
+            assert_eq!(before, after);
+            let (before, after) = shoot(&gpu, &mut fluids, DMat4::IDENTITY, 10.0, 1.0);
+            assert_eq!(at(&before, 0, 0), at(&after, 0, 0), "nothing changes beside the fluid");
+            let (b, a) = (at(&before, 24, 16), at(&after, 24, 16));
+            assert!((0..3).any(|c| (a[c] - b[c]).abs() > 0.05), "{b:?} should differ from {a:?}");
+            // Something halfway in hides half the smoke.
+            if !liquid {
+                let half = at(&shoot(&gpu, &mut fluids, DMat4::IDENTITY, 3.0, 1.0).1, 24, 16);
+                assert!(half[2] > a[2] + 0.005 && half[2] < b[2] - 0.05, "{half:?}");
+            }
+            assert!(after.iter().flatten().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn a_moved_turned_and_scaled_fluid_looks_the_same() {
+        let gpu = Gpu::headless().unwrap();
+        let turn = glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.3, -0.7, 1.9);
+        let m = DMat4::from_scale_rotation_translation(DVec3::splat(3.0), turn, DVec3::new(20.0, -7.0, 4.0));
+        for liquid in [false, true] {
+            let (_, a) = shoot(&gpu, &mut [ball(&gpu, liquid, DMat4::IDENTITY)], DMat4::IDENTITY, 10.0, 1.0);
+            let (_, b) = shoot(&gpu, &mut [ball(&gpu, liquid, m)], m, 10.0, 1.0);
+            let off = a.iter().zip(&b).map(|(a, b)| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max)).sum::<f32>() / a.len() as f32;
+            assert!(off < 0.004, "liquid {liquid}: {off}");
+        }
+    }
+
+    #[test]
+    fn a_transparent_film_stays_transparent_beside_the_fluid() {
+        let gpu = Gpu::headless().unwrap();
+        for liquid in [false, true] {
+            let (_, p) = shoot(&gpu, &mut [ball(&gpu, liquid, DMat4::IDENTITY)], DMat4::IDENTITY, 1e10, 0.0);
+            assert_eq!(at(&p, 0, 0)[3], 0.0);
+            assert!(at(&p, 24, 16)[3] > 0.02, "{:?}", at(&p, 24, 16));
+        }
+    }
+
+    #[test]
+    fn fire_and_shadow_match_the_fluid() {
+        let gpu = Gpu::headless().unwrap();
+        let f = ball(&gpu, false, DMat4::from_scale(DVec3::splat(2.0)));
+        let fire = light::fire(&f);
+        assert_eq!(fire.len(), 12);
+        let folder = std::env::temp_dir();
+        let file = folder.join(format!("swirrel-sheets-{}.bin", std::process::id()));
+        assert!(light::sheets(&f, DVec3::new(0.3, 0.2, 0.9).normalize(), &file).unwrap().is_some());
+        let sheets: Vec<f32> = bytemuck::pod_collect_to_vec(&std::fs::read(&file).unwrap());
+        std::fs::remove_file(file).unwrap();
+        // Straight through the middle, all sheets together leave as much as 0.8 m of this smoke does.
+        let n = 128;
+        let left: f32 = (0..8).map(|s| sheets[(s * n * n + n / 2 * n + n / 2) * 4]).product();
+        let want = (-0.8f32 * 9.0).exp();
+        assert!((left.ln() / want.ln() - 1.0).abs() < 0.08, "{left} and {want}");
+    }
+}

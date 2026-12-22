@@ -267,7 +267,8 @@ impl<'a> In<'a> {
     }
     fn skip_meta(&mut self) -> Result<()> {
         for _ in 0..self.u32()? {
-            (self.str()?, self.str()?);
+            self.str()?;
+            self.str()?;
             let n = self.u32()? as usize;
             self.take(n)?;
         }
