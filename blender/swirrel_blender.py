@@ -20,17 +20,27 @@ bl_info = {
     "category": "Import-Export",
 }
 
+import atexit
+import collections
+import contextlib
 import json
 import math
 import os
+import queue
+import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+import traceback
 import zlib
 
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 
 # Swirrel watches the second folder, and notes its latest export beside it.
@@ -265,6 +275,8 @@ def import_bake(context, manifest_path, start=None):
 
     volume = bpy.data.volumes.new(info["name"])
     volume.filepath = first
+    if hasattr(volume, "swirrel"):
+        volume.swirrel.fill(info)
     # Grid names are only known once a file is read. Read it before this becomes a sequence: a sequence
     # looks for frame 0 until Blender next updates, and showed nothing after failing to find it.
     if info["velocity"] and volume.grids.load():
@@ -571,7 +583,784 @@ class SWIRREL_PT_panel(bpy.types.Panel):
         column.label(text=f"Latest: {name}" if manifest else "Export from Swirrel first")
 
 
-CLASSES = (SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_OT_match, SWIRREL_PT_panel)
+# --- The render engine. Swirrel draws the fluid, and a second Blender without a window draws the rest.
+# --- See docs/RENDER_ENGINE.md in Swirrel's repository.
+
+PROTOCOL = 1
+FINER = 2
+EEVEE = "BLENDER_EEVEE_NEXT" if (4, 2, 0) <= bpy.app.version < (5, 0, 0) else "BLENDER_EEVEE"
+REST = {"EEVEE": EEVEE, "CYCLES": "CYCLES"}
+
+
+class Stopped(Exception):
+    """The user pressed Esc."""
+
+
+class Program:
+    """Another program that answers questions, each a line of JSON."""
+
+    def __init__(self, name, command):
+        self.name = name
+        self.said = collections.deque(maxlen=30)
+        self.lines = queue.Queue()
+        flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", **flags)
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self):
+        for line in self.process.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def ask(self, question, stop=lambda: False, progress=lambda share, text: None):
+        try:
+            self.process.stdin.write(json.dumps(question) + "\n")
+            self.process.stdin.flush()
+        except OSError:
+            pass  # It has ended. The loop below finds out why.
+        while True:
+            try:
+                line = self.lines.get(timeout=0.1)
+            except queue.Empty:
+                if stop():
+                    self.close()
+                    raise Stopped from None
+                continue
+            if line is None:
+                self.close()
+                last = next((s for s in reversed(self.said) if "rror" in s), self.said[-1] if self.said else "it gave no reason")
+                raise RuntimeError(f"{self.name} stopped: {last}")
+            if not line.startswith('{"'):
+                if line.strip():
+                    self.said.append(line.strip())
+                continue
+            answer = json.loads(line)
+            if "progress" in answer:
+                progress(answer["progress"], answer["text"])
+            elif "error" in answer:
+                raise RuntimeError(answer["error"])
+            else:
+                return answer
+
+    @property
+    def alive(self):
+        return self.process.poll() is None
+
+    def close(self):
+        if self.alive:
+            self.process.kill()
+        self.process.wait()
+
+
+def find_swirrel():
+    """Swirrel's program: where it last ran, or where apps usually are."""
+    inside = "Contents/MacOS/swirrel"
+    places = [os.environ.get("SWIRREL_APP", "")]
+    try:
+        with open(os.path.join(HOME, "app.txt"), encoding="utf-8") as f:
+            places.append(f.read().strip())
+    except OSError:
+        pass
+    for folder in ("/Applications", "~/Applications", "~/Downloads", "~/Desktop"):
+        places.append(os.path.join(os.path.expanduser(folder), "Swirrel.app", inside))
+    places.append(shutil.which("swirrel") or "")
+    found = next((p for p in places if os.path.isfile(p)), None)
+    if not found and sys.platform == "darwin":
+        search = ["mdfind", "kMDItemCFBundleIdentifier == 'io.github.capy-s-ai-projects.swirrel'"]
+        apps = subprocess.run(search, capture_output=True, text=True).stdout.splitlines()
+        found = next((p for p in (os.path.join(a, inside) for a in apps) if os.path.isfile(p)), None)
+    return found
+
+
+class Session:
+    """What stays open between frames: both programs, and a folder for the files they pass on."""
+
+    def __init__(self):
+        self.folder = None
+        self.programs = {}
+        # The scene the helper has open.
+        self.copied = None
+
+    def path(self, name):
+        if self.folder is None or not os.path.isdir(self.folder):
+            self.folder = tempfile.mkdtemp(prefix="swirrel-")
+        return os.path.join(self.folder, name)
+
+    def swirrel(self):
+        program = self.programs.get("swirrel")
+        if program is None or not program.alive:
+            path = find_swirrel()
+            if path is None:
+                raise RuntimeError("Swirrel was not found. Open the Swirrel app once, then render again")
+            program = Program("Swirrel", [path, "blender"])
+            if program.ask({"do": "hello"}).get("protocol") != PROTOCOL:
+                program.close()
+                raise RuntimeError("This add-on and the Swirrel app are from different versions. In Swirrel, choose File > Add Swirrel to Blender")
+            self.programs["swirrel"] = program
+        return program
+
+    def helper(self):
+        program = self.programs.get("helper")
+        if program is None or not program.alive:
+            me = os.path.abspath(__file__)
+            # As the `bpy` module there is no Blender program, only Python.
+            command = [bpy.app.binary_path, "--background", "--python", me, "--"] if bpy.app.binary_path else [sys.executable, me]
+            program = self.programs["helper"] = Program("The second Blender", [*command, "--swirrel-helper"])
+            self.copied = None
+        return program
+
+    def rest(self):
+        """Lets go of the scene, keeping the programs ready for the next render."""
+        self.copied = None
+        helper = self.programs.get("helper")
+        if helper and helper.alive:
+            try:
+                helper.ask({"do": "rest"})
+            except RuntimeError:
+                pass
+
+    def close(self):
+        for program in self.programs.values():
+            program.close()
+        self.programs = {}
+        if self.folder:
+            shutil.rmtree(self.folder, ignore_errors=True)
+            self.folder = None
+
+
+SESSION = Session()
+atexit.register(SESSION.close)
+
+
+def _rows(matrix):
+    return [list(row) for row in matrix]
+
+
+def manifest_of(volume):
+    """The export a volume came from: its folder and what swirrel.json says. None if it is not Swirrel's."""
+    if not volume.filepath:
+        return None
+    folder = os.path.dirname(os.path.abspath(bpy.path.abspath(volume.filepath, library=volume.library)))
+    try:
+        with open(os.path.join(folder, "swirrel.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        return info if info.get("swirrel") == 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_of(item):
+    """The Swirrel volume an object shows, directly or as a liquid's surface."""
+    if item.type == "VOLUME":
+        return item if manifest_of(item.data) else None
+    if item.type == "MESH":
+        for modifier in item.modifiers:
+            if modifier.type == "VOLUME_TO_MESH" and modifier.object and modifier.object.type == "VOLUME":
+                if manifest_of(modifier.object.data):
+                    return modifier.object
+    return None
+
+
+LOOK = ("color", "density", "anisotropy", "flame", "kelvin", "clarity", "ior")
+
+
+def _look_of(volume, info):
+    own = volume.swirrel
+    look = {**{"ior": 1.33, "clarity": 1.5}, **info["look"]}
+    return {k: (list(getattr(own, k)) if k == "color" else getattr(own, k)) if own.ready else look[k] for k in LOOK}
+
+
+def scene_fluids(depsgraph):
+    """Every Swirrel fluid the view layer shows, as Swirrel wants to hear about it."""
+    fluids = []
+    for instance in depsgraph.object_instances:
+        item = instance.object
+        if item.type not in {"VOLUME", "MESH"}:
+            continue
+        cache = _cache_of(item.original)
+        if cache is None:
+            continue
+        info = manifest_of(cache.data)
+        shown = cache.evaluated_get(depsgraph)
+        grids = shown.data.grids
+        # Blender works out which frame of the sequence this is.
+        if not grids.load() or not os.path.isfile(grids.frame_filepath):
+            continue
+        matrix = shown.matrix_world
+        if instance.is_instance:
+            matrix = instance.matrix_world @ item.original.matrix_world.inverted() @ matrix
+        if abs(matrix.determinant()) < 1e-12:
+            continue
+        fluids.append({
+            "file": grids.frame_filepath, "liquid": info["kind"] == "liquid", "voxel": info["voxel"],
+            "size": info.get("domain", {}).get("size"), "matrix": _rows(matrix), "look": _look_of(shown.data, info),
+        })
+    return fluids
+
+
+def scene_lamps(depsgraph):
+    lamps = []
+    for instance in depsgraph.object_instances:
+        if instance.object.type != "LIGHT":
+            continue
+        light, matrix = instance.object.data, instance.matrix_world
+        strength = light.energy * 2 ** getattr(light, "exposure", 0)
+        tint = light.temperature_color if getattr(light, "use_temperature", False) else (1, 1, 1)
+        lamp = {
+            "kind": light.type.lower(), "place": list(matrix.translation), "dir": list(-matrix.col[2].xyz.normalized()),
+            "radius": getattr(light, "shadow_soft_size", 0), "shadow": light.use_shadow,
+        }
+        if light.type == "AREA":
+            wide = light.size
+            deep = light.size_y if light.shape in {"RECTANGLE", "ELLIPSE"} else wide
+            area = wide * deep * (math.pi / 4 if light.shape in {"DISK", "ELLIPSE"} else 1) * abs(matrix.col[0].xyz.length * matrix.col[1].xyz.length)
+            strength *= 1 / math.pi if getattr(light, "normalize", True) else area / math.pi
+            lamp["radius"] = math.sqrt(area / math.pi)
+        elif light.type != "SUN":
+            strength /= 4 * math.pi
+            if not getattr(light, "normalize", True):
+                strength *= math.pi * light.shadow_soft_size ** 2 * 4
+        if light.type == "SPOT":
+            edge = math.cos(light.spot_size / 2)
+            lamp["cone"] = [edge, edge + (1 - edge) * max(light.spot_blend, 1e-3)]
+        lamp["color"] = [c * t * strength for c, t in zip(light.color, tint)]
+        lamps.append(lamp)
+    return lamps
+
+
+def _axes(matrix):
+    """Right, up and forward of something that looks along its own -Z."""
+    turn = matrix.to_quaternion()
+    return turn @ Vector((1, 0, 0)), turn @ Vector((0, 1, 0)), turn @ Vector((0, 0, -1))
+
+
+def camera_eye(depsgraph, camera, size, part):
+    """The camera as Swirrel wants it. `part` is the piece of the picture to draw, from 0 to 1."""
+    if camera is None:
+        raise RuntimeError("The scene has no camera")
+    if camera.data.type not in {"PERSP", "ORTHO"}:
+        raise RuntimeError("Swirrel can draw through perspective and orthographic cameras, not this one")
+    render = depsgraph.scene.render
+    lens = camera.calc_matrix_camera(
+        depsgraph, x=size[0], y=size[1], scale_x=render.pixel_aspect_x, scale_y=render.pixel_aspect_y)
+    return eye_from(lens, camera.matrix_world, part)
+
+
+def eye_from(lens, matrix_world, part=(0, 0, 1, 1)):
+    right, up, forward = _axes(matrix_world)
+    place = matrix_world.translation
+    flat = lens[3][3] == 1
+    # The middle and half size of the part, as Blender's lens counts: -1 to 1.
+    mid = [part[i] + part[i + 2] - 1 for i in (0, 1)]
+    half = [part[i + 2] - part[i] for i in (0, 1)]
+    shift = [(mid[i] - lens[i][3]) / lens[i][i] if flat else (mid[i] + lens[i][2]) / lens[i][i] for i in (0, 1)]
+    aside = right * shift[0] + up * shift[1]
+    return {
+        "lens": "flat" if flat else "perspective",
+        "place": list(place + aside if flat else place),
+        "right": list(right * (half[0] / lens[0][0])), "up": list(up * (half[1] / lens[1][1])),
+        "forward": list(forward if flat else forward + aside),
+    }
+
+
+def _crop(render, size):
+    """The part of the picture to draw, in pixels: left, bottom, right, top."""
+    if not render.use_border:
+        return [0, 0, *size]
+    edges = (render.border_min_x, render.border_min_y, render.border_max_x, render.border_max_y)
+    return [int(np.float32(e) * np.float32(size[i % 2])) for i, e in enumerate(edges)]
+
+
+# Passes both engines can make, with how Blender describes them.
+PASSES = (
+    ("use_pass_z", "Depth", "Z", "VALUE"), ("use_pass_mist", "Mist", "Z", "VALUE"),
+    ("use_pass_position", "Position", "XYZ", "VECTOR"), ("use_pass_normal", "Normal", "XYZ", "VECTOR"),
+    ("use_pass_vector", "Vector", "XYZW", "VECTOR"), ("use_pass_uv", "UV", "UVA", "VECTOR"),
+    ("use_pass_object_index", "Object Index", "X", "VALUE"), ("use_pass_material_index", "Material Index", "X", "VALUE"),
+    ("use_pass_diffuse_direct", "Diffuse Direct", "RGB", "COLOR"), ("use_pass_diffuse_indirect", "Diffuse Indirect", "RGB", "COLOR"),
+    ("use_pass_diffuse_color", "Diffuse Color", "RGB", "COLOR"), ("use_pass_glossy_direct", "Glossy Direct", "RGB", "COLOR"),
+    ("use_pass_glossy_indirect", "Glossy Indirect", "RGB", "COLOR"), ("use_pass_glossy_color", "Glossy Color", "RGB", "COLOR"),
+    ("use_pass_transmission_direct", "Transmission Direct", "RGB", "COLOR"),
+    ("use_pass_transmission_indirect", "Transmission Indirect", "RGB", "COLOR"),
+    ("use_pass_transmission_color", "Transmission Color", "RGB", "COLOR"),
+    ("use_pass_emit", "Emission", "RGB", "COLOR"), ("use_pass_environment", "Environment", "RGB", "COLOR"),
+    ("use_pass_ambient_occlusion", "Ambient Occlusion", "RGB", "COLOR"), ("use_pass_shadow", "Shadow", "RGB", "COLOR"),
+)
+
+
+class SwirrelRenderEngine(bpy.types.RenderEngine):
+    bl_idname = "SWIRREL"
+    bl_label = "Swirrel"
+    bl_use_eevee_viewport = True
+    bl_use_preview = False
+
+    def update_render_passes(self, scene, renderlayer):
+        self.register_pass(scene, renderlayer, "Combined", 4, "RGBA", "COLOR")
+        for setting, name, channels, kind in PASSES:
+            if getattr(renderlayer, setting, False):
+                self.register_pass(scene, renderlayer, name, len(channels), channels, kind)
+        for setting, name in (("object", "CryptoObject"), ("material", "CryptoMaterial"), ("asset", "CryptoAsset")):
+            if getattr(renderlayer, "use_pass_cryptomatte_" + setting):
+                for i in range((min(16, renderlayer.pass_cryptomatte_depth) + 1) // 2):
+                    self.register_pass(scene, renderlayer, f"{name}{i:02}", 4, "rgba", "COLOR")
+
+    def render(self, depsgraph):
+        try:
+            self._render(depsgraph)
+        except Stopped:
+            pass
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            self.error_set(f"Swirrel: {error}")
+
+    def _render(self, depsgraph):
+        scene, layer = depsgraph.scene, depsgraph.view_layer
+        render = scene.render
+        full = [int(n * render.resolution_percentage / 100) for n in (render.resolution_x, render.resolution_y)]
+        crop = _crop(render, full)
+        part = [crop[i] / full[i % 2] for i in range(4)]
+        self.update_stats("", "Swirrel: reading the fluid")
+        fluids = scene_fluids(depsgraph)
+        eye = camera_eye(depsgraph, self.camera_override or scene.camera, full, part)
+
+        job = {
+            "do": "render", "layer": layer.name, "frame": scene.frame_current, "subframe": scene.frame_subframe,
+            "engine": REST[scene.swirrel.rest], "folder": os.path.dirname(SESSION.path("")), "size": full, "crop": crop,
+        }
+        if fluids:
+            swirrel = SESSION.swirrel()
+            plan = swirrel.ask({
+                "do": "prepare", "fluids": fluids, "lamps": scene_lamps(depsgraph), "folder": job["folder"],
+            }, self.test_break)
+            job["plan"] = plan
+
+        if SESSION.copied != scene.name_full or not SESSION.helper().alive:
+            helper = SESSION.helper()
+            job["open"] = SESSION.path("scene.blend")
+            job["scene"] = scene.name
+            bpy.data.libraries.write(job["open"], {scene.original}, path_remap="ABSOLUTE", fake_user=False)
+        helper = SESSION.helper()
+
+        def progress(share, text):
+            self.update_progress(share)
+            self.update_stats("", text)
+
+        made = helper.ask(job, self.test_break, progress)
+        SESSION.copied = scene.name_full
+
+        size = (self.resolution_x, self.resolution_y)
+        result = self.begin_result(0, 0, *size, layer=layer.name)
+        result.load_from_file(made["picture"])
+        if fluids:
+            self.update_stats("", "Swirrel: drawing the fluid")
+            out = SESSION.path("done.bin")
+            swirrel.ask({"do": "draw", "camera": eye, "frame": scene.frame_current, "out": out, **made}, self.test_break)
+            pixels = np.fromfile(out, np.float32)
+            if len(pixels) != size[0] * size[1] * 4:
+                raise RuntimeError("the picture came back in the wrong size")
+            result.layers[0].passes["Combined"].rect.foreach_set(pixels)
+        self.end_result(result)
+
+
+@bpy.app.handlers.persistent
+def _on_render_start(scene, *_):
+    # The scene may have changed since the helper last saw it.
+    SESSION.copied = None
+
+
+@bpy.app.handlers.persistent
+def _on_render_end(scene, *_):
+    if scene.render.engine == "SWIRREL":
+        SESSION.rest()
+
+
+# --- The helper: runs in the second Blender.
+
+
+class Helper:
+    def __init__(self):
+        self.scene = None
+
+    def run(self):
+        bpy.app.handlers.render_stats.append(self._stats)
+        for line in sys.stdin:
+            job = json.loads(line)
+            try:
+                if job["do"] == "rest":
+                    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+                    self.scene = None
+                    answer = {}
+                else:
+                    answer = self.render(job)
+            except Exception as error:
+                traceback.print_exc()
+                answer = {"error": str(error)}
+            self._say(answer)
+
+    def _say(self, answer):
+        # On a line of its own, whatever Blender printed last.
+        print("\n" + json.dumps({"ok": 1, **answer} if "progress" not in answer and "error" not in answer else answer), flush=True)
+
+    def _stats(self, text, *_):
+        found = re.search(r"(\d+) ?/ ?(\d+)", text if isinstance(text, str) else "")
+        now = time.monotonic()
+        if found and self.watched and now - self.told > 0.2:
+            self.told = now
+            share = int(found[1]) / max(int(found[2]), 1)
+            self._say({"progress": share, "text": f"Rendering {found[1]} / {found[2]} samples"})
+
+    told = 0
+    watched = False
+
+    def open(self, job):
+        bpy.ops.wm.open_mainfile(filepath=job["open"], load_ui=False, use_scripts=True)
+        self.scene = scene = bpy.data.scenes[job["scene"]]
+        for window in bpy.context.window_manager.windows:
+            window.scene = scene
+        render = scene.render
+        render.engine = job["engine"]
+        render.use_compositing = render.use_sequencer = render.use_multiview = False
+        render.use_file_extension = render.use_stamp = render.use_placeholder = False
+        render.use_overwrite = True
+        render.use_persistent_data = True
+        render.resolution_percentage = 100
+        settings = render.image_settings
+        if hasattr(settings, "media_type"):
+            settings.media_type = "MULTI_LAYER_IMAGE"
+        settings.file_format = "OPEN_EXR_MULTILAYER"
+        settings.color_depth = "32"
+        settings.exr_codec = "NONE"
+        # Swirrel draws its own fluids. Only their contents go, in case something is parented to them.
+        fluids = [(o, _cache_of(o)) for o in scene.objects]
+        nothing = None
+        for item, cache in fluids:
+            if cache is None:
+                continue
+            if item.type == "MESH":
+                item.modifiers.clear()
+            else:
+                nothing = nothing or bpy.data.volumes.new("nothing")
+                item.data = nothing
+        self.camera = bpy.data.objects.new("Swirrel eye", bpy.data.cameras.new("Swirrel eye"))
+        self.added = []
+        self.switches = [(m, m.camera) for m in scene.timeline_markers if m.camera]
+
+    def render(self, job):
+        if "open" in job:
+            self.open(job)
+        scene, plan = self.scene, job.get("plan")
+        for item in self.added:
+            data = item.data
+            bpy.data.objects.remove(item)
+            bpy.data.batch_remove([data])
+        self.added = []
+        for layer in scene.view_layers:
+            layer.use = layer.name == job["layer"]
+        layer = scene.view_layers[job["layer"]]
+        # Markers can switch the camera. Once they have, they must not switch it back from Swirrel's own.
+        for marker, camera in self.switches:
+            marker.camera = camera
+        scene.frame_set(job["frame"], subframe=job["subframe"])
+        for marker, _ in self.switches:
+            marker.camera = None
+        folder = job["folder"]
+        made = {"picture": os.path.join(folder, "picture.exr")}
+        if plan is None:
+            self.shoot(made["picture"], job["size"], job["crop"])
+            return made
+        if self.camera.name not in scene.collection.objects:
+            scene.collection.objects.link(self.camera)
+        centre = self.clear_place(layer.depsgraph, Vector(plan["centre"]), plan["radius"])
+        sheets = [self.sheets(s) for s in plan["sheets"]]
+        for flame in plan["fire"]:
+            self.flame(flame, sheets)
+
+        self.shoot(made["picture"], job["size"], job["crop"], watched=True)
+        with self.quickly(layer):
+            made["depth"] = os.path.join(folder, "depth.exr")
+            self.shoot(made["depth"], [n * FINER for n in job["size"]], [n * FINER for n in job["crop"]])
+            view = scene.camera
+            scene.camera = self.camera
+            try:
+                made["lamp_depths"] = []
+                for i, eye in enumerate(plan["lamp_eyes"]):
+                    path = eye and os.path.join(folder, f"lamp_{i}.exr")
+                    if eye:
+                        self.aim(eye, plan["radius"])
+                        self.shoot(path, [1024, 512] if eye["lens"] == "round" else [512, 512])
+                    made["lamp_depths"].append(path)
+                with self.softly():
+                    made["around"] = {"file": os.path.join(folder, "around.exr"), "place": list(centre)}
+                    self.aim({"lens": "round", "place": centre, "right": (1, 0, 0), "up": (0, 0, 1), "forward": (0, 1, 0)}, plan["radius"])
+                    self.shoot(made["around"]["file"], [512, 256])
+            finally:
+                scene.camera = view
+        return made
+
+    def shoot(self, path, size, crop=None, watched=False):
+        """Renders one picture. The crop is in pixels: left, bottom, right, top."""
+        render = self.scene.render
+        render.resolution_x, render.resolution_y = size
+        crop = crop or [0, 0, *size]
+        render.use_border = crop != [0, 0, *size]
+        render.use_crop_to_border = True
+        if render.use_border:
+            # A little past the pixel's edge, so rounding cannot fall to the wrong side of it.
+            edges = [(c + 0.01) / size[i % 2] for i, c in enumerate(crop)]
+            render.border_max_x, render.border_max_y = edges[2:]
+            render.border_min_x, render.border_min_y = edges[:2]
+        render.filepath = path
+        self.watched = watched
+        bpy.ops.render.render(write_still=True, scene=self.scene.name)
+        self.watched = False
+
+    @contextlib.contextmanager
+    def quickly(self, layer):
+        """Settings for pictures of which only the depth counts."""
+        scene, cycles, eevee = self.scene, self.scene.cycles, self.scene.eevee
+        with _Changed() as change:
+            change(scene.render, use_motion_blur=False, film_transparent=True, use_freestyle=False)
+            change(cycles, samples=1, use_adaptive_sampling=False, use_denoising=False, max_bounces=0)
+            change(eevee, taa_render_samples=1, use_raytracing=False)
+            for setting in dir(layer):
+                if setting.startswith("use_pass_") and isinstance(getattr(layer, setting), bool):
+                    change(layer, **{setting: setting in {"use_pass_combined", "use_pass_z"}})
+            if scene.camera:
+                change(scene.camera.data.dof, use_dof=False)
+            yield
+
+    @contextlib.contextmanager
+    def softly(self):
+        """Settings for the small view around the fluid, which water reflects."""
+        scene = self.scene
+        with _Changed() as change:
+            change(scene.render, film_transparent=False)
+            change(scene.cycles, samples=32, max_bounces=4)
+            change(scene.eevee, taa_render_samples=8)
+            if not hasattr(self.camera.data, "panorama_type"):
+                # Older versions of EEVEE cannot look all around.
+                change(scene.render, engine="CYCLES")
+            yield
+
+    def aim(self, eye, radius):
+        camera, lens = self.camera.data, eye["lens"]
+        right, up, forward = (Vector(eye[k]) for k in ("right", "up", "forward"))
+        turn = Matrix((right.normalized(), up.normalized(), -forward.normalized())).transposed()
+        self.camera.matrix_world = Matrix.LocRotScale(Vector(eye["place"]), turn, None)
+        camera.sensor_fit = "AUTO"
+        camera.clip_start, camera.clip_end = 0.01, 10000
+        if lens == "round":
+            camera.type = "PANO"
+            holder = camera if hasattr(camera, "panorama_type") else camera.cycles
+            holder.panorama_type = "EQUIRECTANGULAR"
+        elif lens == "flat":
+            camera.type = "ORTHO"
+            camera.ortho_scale = 2 * right.length
+            camera.clip_end = max(radius * 25, 210) + radius * 4
+        else:
+            camera.type = "PERSP"
+            camera.angle = 2 * math.atan(right.length)
+
+    def add(self, name, data):
+        item = bpy.data.objects.new(name, data)
+        self.scene.collection.objects.link(item)
+        self.added.append(item)
+        return item
+
+    def sheets(self, plan):
+        """The fluid's shadow: tinted sheets that only light can see."""
+        width, height = plan["size"]
+        pixels = np.fromfile(plan["file"], np.float32)
+        if self.scene.render.engine != "CYCLES":
+            # EEVEE darkens a tint to about this power's inverse. Measured in 5.3.
+            pixels **= 0.75
+        image = bpy.data.images.new("Swirrel shadow", width, height, float_buffer=True, is_data=True)
+        image.pixels.foreach_set(pixels)
+        image.update()
+        points = [p for sheet in plan["corners"] for p in sheet]
+        mesh = bpy.data.meshes.new("Swirrel shadow")
+        mesh.from_pydata(points, [], [range(i, i + 4) for i in range(0, len(points), 4)])
+        count = len(plan["corners"])
+        uv = mesh.uv_layers.new()
+        for i in range(count):
+            for k, (u, v) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))):
+                uv.data[i * 4 + k].uv = (u, (i + v) / count)
+        material, tree = _new_material("Swirrel shadow")
+        picture = tree.nodes.new("ShaderNodeTexImage")
+        picture.image = image
+        picture.extension = "EXTEND"
+        clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+        tree.links.new(picture.outputs[0], clear.inputs[0])
+        tree.links.new(clear.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs[0])
+        if hasattr(material, "surface_render_method"):
+            material.surface_render_method = "DITHERED"
+            material.use_transparent_shadow = True
+        mesh.materials.append(material)
+        item = self.add("Swirrel shadow", mesh)
+        item.visible_camera = item.visible_glossy = item.visible_transmission = item.visible_volume_scatter = False
+        cycles = self.scene.cycles
+        cycles.transparent_max_bounces = min(max(cycles.transparent_max_bounces, 8) + count, 1024)
+        return item
+
+    def flame(self, plan, sheets):
+        """A lamp in place of some of the fire."""
+        lamp = bpy.data.lights.new("Swirrel fire", "POINT")
+        most = max(plan["color"])
+        lamp.energy = most * 4 * math.pi
+        lamp.color = [c / most for c in plan["color"]]
+        lamp.shadow_soft_size = plan["radius"]
+        item = self.add("Swirrel fire", lamp)
+        item.location = plan["place"]
+        # The fire sits among its own smoke's sheets, and should shine past them.
+        if sheets and hasattr(item, "light_linking"):
+            skip = bpy.data.collections.new("Swirrel shadow")
+            for sheet in sheets:
+                skip.objects.link(sheet)
+            item.light_linking.blocker_collection = skip
+            for member in skip.collection_objects:
+                member.light_linking.link_state = "EXCLUDE"
+
+    def clear_place(self, depsgraph, centre, radius):
+        """A spot in or near the fluid that is not inside an object."""
+        ways = [Vector(w) for w in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))]
+        for step in [Vector(), Vector((0, 0, 0.5)), *(w * 0.5 for w in ways[:4]), Vector((0, 0, 1))]:
+            place = centre + step * radius
+            hits = [self.scene.ray_cast(depsgraph, place, way) for way in ways]
+            if sum(hit[0] and hit[2].dot(way) > 0 for hit, way in zip(hits, ways)) < 4:
+                return place
+        return centre
+
+
+class _Changed:
+    """Changes settings and puts them back."""
+
+    def __enter__(self):
+        self.before = []
+        return self
+
+    def __call__(self, owner, **settings):
+        for name, value in settings.items():
+            if hasattr(owner, name):
+                self.before.append((owner, name, getattr(owner, name)))
+                setattr(owner, name, value)
+
+    def __exit__(self, *_):
+        for owner, name, value in reversed(self.before):
+            setattr(owner, name, value)
+
+
+# --- Settings and panels.
+
+
+class SwirrelSceneSettings(bpy.types.PropertyGroup):
+    rest: bpy.props.EnumProperty(
+        name="Everything Else", description="What draws everything that is not fluid", default="EEVEE",
+        items=(("EEVEE", "EEVEE", "Fast"), ("CYCLES", "Cycles", "Slower and more lifelike")),
+        update=lambda self, context: share_panels())
+
+
+class SwirrelLook(bpy.types.PropertyGroup):
+    """How Swirrel draws a fluid. Starts as it was in Swirrel."""
+
+    ready: bpy.props.BoolProperty(options={"HIDDEN"})
+    color: bpy.props.FloatVectorProperty(name="Color", subtype="COLOR", size=3, min=0, max=1, default=(0.8, 0.8, 0.8))
+    density: bpy.props.FloatProperty(name="Density", description="How thick the smoke looks", min=0, soft_max=50, default=12)
+    anisotropy: bpy.props.FloatProperty(name="Anisotropy", description="Above 0, smoke glows brightest with the light behind it", min=-0.9, max=0.9, default=0.2)
+    flame: bpy.props.FloatProperty(name="Flame Brightness", min=0, soft_max=20, default=3)
+    kelvin: bpy.props.FloatProperty(name="Flame Temperature", description="Low is red, high is white and blue", min=500, soft_max=6000, max=12000, default=1500)
+    clarity: bpy.props.FloatProperty(name="Clarity", description="How far you can see into the liquid", min=0.01, soft_max=10, default=1.5, subtype="DISTANCE")
+    ior: bpy.props.FloatProperty(name="IOR", description="How strongly the liquid bends light. Water is 1.33", min=1, max=3, default=1.33)
+
+    def fill(self, info):
+        for name, value in info["look"].items():
+            if name in LOOK:
+                setattr(self, name, value)
+        self.ready = True
+
+
+@bpy.app.handlers.persistent
+def _on_load(*_):
+    """Gives fluids from older versions of the add-on their settings, and shows the right panels."""
+    for volume in bpy.data.volumes:
+        info = None if volume.swirrel.ready or not volume.is_editable else manifest_of(volume)
+        if info:
+            volume.swirrel.fill(info)
+    share_panels()
+
+
+def _panels(kind=bpy.types.Panel):
+    for item in kind.__subclasses__():
+        yield item
+        yield from _panels(item)
+
+
+def share_panels(on=True):
+    """Shows the settings of whichever engine draws the rest, as if it had been chosen itself."""
+    scene = getattr(bpy.context, "scene", None)
+    chosen = REST[scene.swirrel.rest] if on and scene else EEVEE
+    for panel in _panels():
+        engines = getattr(panel, "COMPAT_ENGINES", None)
+        if isinstance(engines, set) and not panel.__name__.startswith("SWIRREL"):
+            if on and chosen in engines:
+                engines.add("SWIRREL")
+            else:
+                engines.discard("SWIRREL")
+
+
+class SWIRREL_PT_render(bpy.types.Panel):
+    bl_label = "Swirrel"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "render"
+    bl_options = {"HIDE_HEADER"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine == "SWIRREL"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.row().prop(context.scene.swirrel, "rest", expand=True)
+        if context.scene.swirrel.rest == "CYCLES":
+            layout.prop(context.scene.cycles, "device")
+
+
+class SWIRREL_PT_look(bpy.types.Panel):
+    bl_label = "Swirrel Look"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "data"
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine == "SWIRREL" and context.object and _cache_of(context.object)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        volume = _cache_of(context.object).data
+        look = volume.swirrel
+        column = layout.column()
+        column.prop(look, "color")
+        if manifest_of(volume)["kind"] == "liquid":
+            names = ("clarity", "ior")
+        else:
+            names = ("density", "anisotropy", "flame", "kelvin")
+        for name in names:
+            column.prop(look, name)
+
+
+CLASSES = (
+    SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_OT_match, SWIRREL_PT_panel,
+    SwirrelSceneSettings, SwirrelLook, SwirrelRenderEngine, SWIRREL_PT_render, SWIRREL_PT_look,
+)
+HANDLERS = (
+    (bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.render_init, _on_render_start),
+    (bpy.app.handlers.render_complete, _on_render_end), (bpy.app.handlers.render_cancel, _on_render_end),
+)
 
 
 def _menu(self, context):
@@ -581,11 +1370,24 @@ def _menu(self, context):
 def register():
     for item in CLASSES:
         bpy.utils.register_class(item)
+    bpy.types.Scene.swirrel = bpy.props.PointerProperty(type=SwirrelSceneSettings)
+    bpy.types.Volume.swirrel = bpy.props.PointerProperty(type=SwirrelLook)
     bpy.types.TOPBAR_MT_file_import.append(_menu)
+    for when, what in HANDLERS:
+        when.append(what)
+    # While Blender starts, its data and the other engines' panels are not there yet.
+    bpy.app.timers.register(_on_load, first_interval=0.1)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_on_load):
+        bpy.app.timers.unregister(_on_load)
+    SESSION.close()
+    share_panels(on=False)
+    for when, what in HANDLERS:
+        when.remove(what)
     bpy.types.TOPBAR_MT_file_import.remove(_menu)
+    del bpy.types.Scene.swirrel, bpy.types.Volume.swirrel
     for item in reversed(CLASSES):
         bpy.utils.unregister_class(item)
 
@@ -602,7 +1404,9 @@ def main(manifest):
 
 
 if __name__ == "__main__":
-    if "--" in sys.argv:
+    if "--swirrel-helper" in sys.argv:
+        Helper().run()
+    elif "--" in sys.argv:
         main(sys.argv[sys.argv.index("--") + 1])
     else:
         register()

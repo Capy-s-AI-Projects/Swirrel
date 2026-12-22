@@ -181,7 +181,7 @@ impl Service {
         match ask {
             Ask::Hello => Ok(json!({ "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION"), "gpu": self.gpu.name })),
             Ask::Prepare(p) => self.prepare(p),
-            Ask::Draw(d) => self.draw(d).map(|()| json!({})),
+            Ask::Draw(d) => self.draw(d).map(|()| json!({ "done": true })),
         }
     }
 
