@@ -19,6 +19,11 @@ Blender gives an add-on no way to call EEVEE from inside another engine. So:
 Both programs stay open between frames, so an animation pays for starting them once. The user's own file
 is never changed.
 
+**The viewport** works the same way, with a second pair of programs of its own and on a thread of its own, so
+Blender never waits. While things move it asks for small, coarse pictures, as large as can be made in about
+0.12 s, and once they are still for sharp ones. Moving the view needs only a new picture. Moving an object
+needs a new copy of the scene, and a new frame needs new firelight and shadows.
+
 | Question | Choice | Why |
 |---|---|---|
 | Where the fluid comes from | Our own exports, read back by Swirrel | One file for every engine, any frame at once, old exports work. Simulating again would have to start from frame 1 |
@@ -38,9 +43,10 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 | The other engine's picture cannot be had from inside F12 | **Works**, also from the render thread of a windowed Blender. The scene copy took 0.02 s |
 | The helper is slow to start | Under 1 s, once |
 | EEVEE ignores fluid shadows | **True for volumes.** Tinted sheets work. Cycles matches the tint asked for, EEVEE darkens it to about its power of 1.4, which is corrected |
+| Firelight only roughly right | Compared with a fire Cycles simulates fully: about 0.9 times as bright, in nearly the same colour. EEVEE matches Cycles without bounced light exactly |
 | Lamps inside the fire are blocked by its own sheets | Light linking leaves the sheets out, in both engines |
 | No 360 degree view from EEVEE | **Works** |
-| No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works |
+| No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works, but has to change the user's own viewport settings for a moment and can only show EEVEE. The viewport uses the helper instead |
 | EEVEE without a window on a Mac | To be tested on the Mac in CI |
 
 ## Order
@@ -56,3 +62,5 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 - No motion blur or depth of field on the fluid itself. Objects keep theirs.
 - Water bends what the camera could see without it. Hidden sides come from the small 360 degree view.
 - Up to seven lamps light a fluid. The strongest are used.
+- EEVEE does not bounce light between surfaces, so firelight looks dimmer there than in Cycles.
+- The viewport shows a mesh being edited once Edit Mode is left.

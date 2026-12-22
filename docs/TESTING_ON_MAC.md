@@ -41,6 +41,12 @@ Building it yourself with `cargo run --release` avoids this entirely.
       appears to an emitter, and the domain should fit itself around it.
 - [ ] **Back into Blender.** Export for Blender with **Export only**, then press **Bring in simulation** in the
       Swirrel tab.
+- [ ] **Swirrel as render engine.** Put a few objects around an exported fire or Dam Break. In the Render tab,
+      set Render Engine to **Swirrel**, and press F12. Try both EEVEE and Cycles under it. Fluid should sit in
+      front of some objects and behind others, and fire should light them.
+- [ ] **Stopping it.** Press Esc during a long render. It should stop within a second, and F12 should work again.
+- [ ] **Live view.** Switch the viewport to Rendered. Orbit, move an object, and play. The picture is coarse
+      while things move, and should be sharp about a second after. How smooth does it feel?
 - [ ] **Video.** Export a video and open it in QuickTime. Press F12 for a single picture.
 - [ ] **High resolution.** Set the solver's Resolution to 256. It should run slowly or explain that
       memory ran out, never crash.

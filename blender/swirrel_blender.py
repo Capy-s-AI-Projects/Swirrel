@@ -1247,8 +1247,9 @@ class Helper:
             return
         self.told = now
         found = re.search(r"(\d+) ?/ ?(\d+)", text)
-        # Cycles puts its memory in front.
-        said = f"Rendering {found[1]} / {found[2]} samples" if found else text.split("|", 1)[-1].strip()
+        # Cycles puts its time, memory and view layer in front.
+        parts = [p.strip() for p in text.split("|") if ":" not in p and ", " not in p]
+        said = f"Rendering {found[1]} / {found[2]} samples" if found else " | ".join(parts)
         self._say({"progress": int(found[1]) / max(int(found[2]), 1) if found else 0, "text": said})
 
     told = 0

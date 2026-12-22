@@ -88,6 +88,7 @@ is compiled in.
 7. macOS CI on Metal, `.app` bundle
 8. Optimisation pass, docs, Mac testing checklist
 9. Keyframes, objects from Blender, frame stepping, pictures and video
+10. Swirrel as a render engine in Blender: see [RENDER_ENGINE.md](RENDER_ENGINE.md)
 
 ## Not in the first version
 

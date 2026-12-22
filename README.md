@@ -78,6 +78,13 @@ camera, light and timing already set up. To add it to the scene you have open, p
 **Bring in simulation** in the Swirrel tab. It adds the latest finished export, not the live preview.
 **Match Swirrel's look** adds its sun, sky and ground too. Fire looks right in EEVEE and Cycles, water needs Cycles.
 
+**Swirrel as render engine:** fluid looks best in Swirrel's own renderer, so with the add-on it is also in
+Blender's list of render engines, next to EEVEE and Cycles. Pick **Swirrel** in the Render tab, and under it
+what draws **Everything Else**: EEVEE or Cycles, with their usual settings below. F12, animations and
+Rendered shading in the viewport all work. Fire lights the objects around it, smoke and water cast shadows,
+and you can see through water. Change how a fluid looks under **Swirrel Look** in its Data tab. The Swirrel app has to be on the
+same computer. What it cannot do yet, such as fluid in mirrors, is in [docs/RENDER_ENGINE.md](docs/RENDER_ENGINE.md).
+
 Smoke and fire arrive as `density`, `temperature` and `flame`, liquid as `surface`, both with
 `velocity` for motion blur. Objects the fluid hits are not exported.
 

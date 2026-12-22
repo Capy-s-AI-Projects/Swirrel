@@ -98,6 +98,8 @@ aside = to_eye.normalized().cross(Vector((0, 0, 1)))
 def thing(make, colour, place, **how):
     make(location=place, **how)
     material = bpy.data.materials.new("thing")
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True
     material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*colour, 1)
     bpy.context.object.data.materials.append(material)
     return bpy.context.object
