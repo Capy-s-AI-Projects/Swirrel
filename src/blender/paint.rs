@@ -1,7 +1,7 @@
 //! Draws fluids into a picture of the rest of the scene.
 
 use super::fluid::Fluid;
-use super::images::Image;
+use super::images::{Image, NOTHING};
 use super::light::MAX_LAMPS;
 use super::{Eye, Lamp, LampKind, Lens};
 use crate::gpu::{Gpu, Kernel, groups};
@@ -11,8 +11,6 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DMat4, DVec3, Vec3, Vec4};
 use std::sync::Arc;
 
-/// Depths beyond this are open sky.
-const NOTHING: f32 = 1e6;
 /// Drawn in pieces, so no single one keeps the GPU busy for long.
 const TILE: u32 = 512;
 

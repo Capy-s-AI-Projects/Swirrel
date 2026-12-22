@@ -61,6 +61,7 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 | The helper is slow to start | Under 1 s, once |
 | EEVEE ignores fluid shadows | **True for volumes.** Tinted sheets work. Cycles matches the tint asked for, EEVEE darkens it to about its power of 1.4, which is corrected |
 | Firelight only roughly right | Compared with a fire Cycles simulates fully: about 0.9 times as bright, in nearly the same colour. EEVEE matches Cycles without bounced light exactly |
+| EEVEE's depth has holes where a surface is partly see-through, like the fading floor | Water rays fell through them to the bright sky and left white dots. Holes that are mostly surrounded are now filled |
 | Lamps inside the fire are blocked by its own sheets | Light linking leaves the sheets out, in both engines |
 | No 360 degree view from EEVEE | **Works** |
 | No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works, but has to change the user's own viewport settings for a moment and can only show EEVEE. The viewport uses the helper instead, where EEVEE's viewport **works** without a window |

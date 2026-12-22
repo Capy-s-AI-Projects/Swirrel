@@ -87,10 +87,49 @@ fn read_plain(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
     Ok(Image { size, pixels })
 }
 
-pub fn read(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
-    if path.extension().is_some_and(|e| e == "bin") {
-        return read_plain(path, kind);
+/// Depths beyond this are open sky.
+pub const NOTHING: f32 = 1e6;
+
+/// EEVEE draws partly see-through surfaces as specks, which leaves holes in their depth. This fills the ones that
+/// are mostly surrounded, as Cycles does with surfaces that are more solid than not. `z` is where the depth is.
+fn fill_holes(image: &mut Image<[f32; 4]>, z: usize) {
+    let [w, h] = image.size.map(|n| n as i32);
+    for _ in 0..2 {
+        let from = &image.pixels;
+        let filled: Vec<(usize, f32)> = (0..from.len())
+            .into_par_iter()
+            .filter(|i| from[*i][z] >= NOTHING)
+            .filter_map(|i| {
+                let (x, y) = (i as i32 % w, i as i32 / w);
+                let (mut sum, mut count) = (0.0, 0);
+                for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let (x, y) = (x + dx, y + dy);
+                    if (0..w).contains(&x) && (0..h).contains(&y) {
+                        let d = from[(y * w + x) as usize][z];
+                        if d < NOTHING {
+                            sum += d;
+                            count += 1;
+                        }
+                    }
+                }
+                (count >= 5).then(|| (i, sum / count as f32))
+            })
+            .collect();
+        for (i, d) in filled {
+            image.pixels[i][z] = d;
+        }
     }
+}
+
+pub fn read(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
+    let mut image = if path.extension().is_some_and(|e| e == "bin") { read_plain(path, kind)? } else { read_exr(path, kind)? };
+    if kind == Kind::Depth {
+        fill_holes(&mut image, 0);
+    }
+    Ok(image)
+}
+
+fn read_exr(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
     let p = Passes::open(path)?;
     let pixels = match kind {
         Kind::Colour => p.colour()?,
@@ -104,7 +143,9 @@ pub fn read_around(path: &Path) -> Result<Image<[f32; 4]>> {
     let p = Passes::open(path)?;
     let depth = p.get("Depth.Z")?;
     let pixels = p.colour()?.into_iter().zip(depth).map(|(c, d)| [c[0], c[1], c[2], *d]).collect();
-    Ok(Image { size: p.size, pixels })
+    let mut image = Image { size: p.size, pixels };
+    fill_holes(&mut image, 3);
+    Ok(image)
 }
 
 /// Bottom row first, as Blender keeps its pictures.
@@ -119,6 +160,20 @@ pub fn write_raw(path: &Path, pixels: &[[f32; 4]], size: [u32; 2]) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specks_are_filled_but_the_sky_stays() {
+        // Sky above a floor with a hole in every ninth pixel.
+        let (w, h) = (30u32, 30u32);
+        let sky = |y: u32| y < 12;
+        let depth = |x: u32, y: u32| if sky(y) || (x % 3 == 1 && y % 3 == 1) { 1e10 } else { y as f32 };
+        let mut image = Image { size: [w, h], pixels: (0..w * h).map(|i| [depth(i % w, i / w), 0.0, 0.0, 0.0]).collect() };
+        fill_holes(&mut image, 0);
+        for (i, p) in image.pixels.iter().enumerate() {
+            let y = i as u32 / w;
+            assert!(if sky(y) { p[0] == 1e10 } else { (p[0] - y as f32).abs() < 0.6 }, "row {y}: {}", p[0]);
+        }
+    }
 
     #[test]
     fn plain_pictures_turn_the_right_way_up() {
