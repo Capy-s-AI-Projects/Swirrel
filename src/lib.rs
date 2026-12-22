@@ -1,4 +1,5 @@
 pub mod app;
+pub mod blender;
 pub mod cli;
 pub mod export;
 pub mod gpu;

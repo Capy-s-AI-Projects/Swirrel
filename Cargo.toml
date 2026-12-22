@@ -33,6 +33,7 @@ env_logger = "0.11"
 glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
 openh264 = "0.9.10"
 mp4 = "0.14.0"
+exr = { version = "1", default-features = false }
 
 [profile.dev]
 opt-level = 1

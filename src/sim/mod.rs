@@ -18,18 +18,19 @@ pub struct Shared {
     loaded: Vec<Arc<MeshField>>,
 }
 
+pub fn sampler(gpu: &Gpu, mode: wgpu::AddressMode) -> wgpu::Sampler {
+    gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: mode,
+        address_mode_v: mode,
+        address_mode_w: mode,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    })
+}
+
 impl Shared {
     pub fn new(gpu: &Gpu) -> Self {
-        let sampler = |mode| {
-            gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-                address_mode_u: mode,
-                address_mode_v: mode,
-                address_mode_w: mode,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            })
-        };
         let n = NOISE as u32;
         let noise = gpu.volume_with("noise", [n; 3], RGBA16F, wgpu::TextureUsages::empty());
         upload(gpu, &noise, &curl_noise(), 0);
@@ -42,8 +43,8 @@ impl Shared {
         );
         Self {
             noise,
-            wrap: sampler(wgpu::AddressMode::Repeat),
-            clamped: sampler(wgpu::AddressMode::ClampToEdge),
+            wrap: sampler(gpu, wgpu::AddressMode::Repeat),
+            clamped: sampler(gpu, wgpu::AddressMode::ClampToEdge),
             meshes,
             loaded: vec![],
         }
@@ -258,7 +259,7 @@ impl Simulation {
 }
 
 /// Fills whole layers of a volume, starting at layer `z`.
-fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]], z: usize) {
+pub fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]], z: usize) {
     let half: Vec<[half::f16; 4]> = data.par_iter().map(|p| p.map(half::f16::from_f32)).collect();
     let mut size = v.texture.size();
     size.depth_or_array_layers = data.len() as u32 / (size.width * size.height);

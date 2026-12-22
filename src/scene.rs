@@ -264,6 +264,11 @@ pub fn mesh_slots(scene: &Scene) -> Vec<Arc<crate::mesh::MeshField>> {
 }
 
 impl SimUniform {
+    /// Only the grid, for drawing a fluid that is not being simulated.
+    pub fn grid(dims: [u32; 3], origin: Vec3, voxel: f32) -> Self {
+        Self { dims, origin, h: voxel, ..Self::zeroed() }
+    }
+
     pub fn new(scene: &Scene, dt: f32, time: f32) -> Self {
         let slots = mesh_slots(scene);
         let shape = |s: &Shape| {

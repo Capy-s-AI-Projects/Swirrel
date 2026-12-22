@@ -103,16 +103,34 @@ pub struct Renderer {
     frame: u32,
 }
 
-struct Lighting {
-    dims: Dims,
-    light: Volume,
-    embers: Volume,
-    glow: Volume,
+/// Volumes that say how much light reaches each part of the fluid.
+pub struct Lighting {
+    pub dims: Dims,
+    pub light: Volume,
+    pub embers: Volume,
+    pub glow: Volume,
+}
+
+impl Lighting {
+    pub fn new(gpu: &Gpu, dims: Dims) -> Self {
+        // Every glow block lights every other, so keep their number down.
+        let mut block = 8;
+        while cells(groups(dims, [block; 3])) > 4096 {
+            block *= 2;
+        }
+        let coarse = groups(dims, [block; 3]);
+        Self {
+            dims,
+            light: gpu.volume("light", dims.map(|n| n / 2)),
+            embers: gpu.volume("embers", coarse),
+            glow: gpu.volume("glow", coarse),
+        }
+    }
 }
 
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
-        let m = gpu.module("render", &[include_str!("shaders/common.wgsl"), include_str!("shaders/render.wgsl")]);
+        let m = gpu.module("render", &[include_str!("shaders/common.wgsl"), include_str!("shaders/render.wgsl"), include_str!("shaders/studio.wgsl")]);
         let k = |e| gpu.kernel(&m, e);
         let (image, image_view) = make_image(gpu, size);
         Self {
@@ -179,18 +197,7 @@ impl Renderer {
 
         let dims = sim.dims();
         if self.lighting.as_ref().is_none_or(|l| l.dims != dims) {
-            // Every glow block lights every other, so keep their number down.
-            let mut block = 8;
-            while cells(groups(dims, [block; 3])) > 4096 {
-                block *= 2;
-            }
-            let coarse = groups(dims, [block; 3]);
-            self.lighting = Some(Lighting {
-                dims,
-                light: gpu.volume("light", dims.map(|n| n / 2)),
-                embers: gpu.volume("embers", coarse),
-                glow: gpu.volume("glow", coarse),
-            });
+            self.lighting = Some(Lighting::new(gpu, dims));
         }
         let l = self.lighting.as_ref().unwrap();
 

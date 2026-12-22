@@ -1,14 +1,14 @@
-//! Writes OpenVDB files (format 224) with zip compression and active-value masks.
+//! Writes OpenVDB files (format 224) with zip compression and active-value masks, and reads them back.
 //!
 //! The layout is the standard 5-4-3 tree Blender, Houdini and others expect: a root map of 4096^3
 //! nodes, each holding 32^3 children, each holding 16^3 leaves of 8^3 voxels.
 
-use anyhow::Result;
-use flate2::{Compression, write::ZlibEncoder};
+use anyhow::{Context, Result, bail};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use half::f16;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 
 pub struct Grid<'a> {
     pub name: &'a str,
@@ -208,4 +208,206 @@ pub fn encode(grids: &[Grid]) -> Vec<u8> {
 pub fn write(path: &std::path::Path, grids: &[Grid]) -> Result<()> {
     std::fs::write(path, encode(grids))?;
     Ok(())
+}
+
+/// A grid read back from one of our own files.
+pub struct Loaded {
+    pub name: String,
+    pub voxel: f64,
+    /// World position of the grid's lower corner.
+    pub origin: [f64; 3],
+    /// Values a voxel holds: 1, or 3 for a vector.
+    pub parts: usize,
+    leaves: Vec<([usize; 3], Vec<[f32; 3]>)>,
+}
+
+impl Loaded {
+    /// Calls `f` with the place and value of each voxel that was written.
+    pub fn each(&self, mut f: impl FnMut([usize; 3], [f32; 3])) {
+        for (at, values) in &self.leaves {
+            for (i, v) in values.iter().enumerate().filter(|(_, v)| **v != [0.0; 3]) {
+                f([at[0] + (i >> 6), at[1] + (i >> 3 & 7), at[2] + (i & 7)], *v);
+            }
+        }
+    }
+
+    /// One past the furthest voxel written, in whole leaves.
+    pub fn reach(&self) -> [usize; 3] {
+        self.leaves.iter().fold([0; 3], |r, (at, _)| std::array::from_fn(|a| r[a].max(at[a] + 8)))
+    }
+}
+
+struct In<'a>(&'a [u8]);
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.0.len() {
+            bail!("the file ends too soon");
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into()?))
+    }
+    fn f64s(&mut self) -> Result<[f64; 3]> {
+        let b = self.take(24)?;
+        Ok(std::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap())))
+    }
+    fn str(&mut self) -> Result<String> {
+        let n = self.u32()? as usize;
+        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
+    fn skip_meta(&mut self) -> Result<()> {
+        for _ in 0..self.u32()? {
+            (self.str()?, self.str()?);
+            let n = self.u32()? as usize;
+            self.take(n)?;
+        }
+        Ok(())
+    }
+    fn mask(&mut self, words: usize) -> Result<Vec<usize>> {
+        let b = self.take(words * 8)?;
+        Ok((0..words * 64).filter(|i| b[i / 8] >> (i % 8) & 1 == 1).collect())
+    }
+    /// Which children a branch of the tree has. Ours never hold values themselves.
+    fn node(&mut self, log2: usize) -> Result<Vec<usize>> {
+        let words = (1 << (3 * log2)) / 64;
+        let child = self.mask(words)?;
+        if !self.mask(words)?.is_empty() || self.u8()? != 0 {
+            bail!("only files written by Swirrel can be read");
+        }
+        Ok(child)
+    }
+}
+
+/// Reads the named grids of a file `encode` wrote. Files from other programs are refused.
+pub fn read(bytes: &[u8], names: &[&str]) -> Result<Vec<Loaded>> {
+    let mut f = In(bytes);
+    if f.i64()? != 0x5644_4220 {
+        bail!("this is not an OpenVDB file");
+    }
+    if f.u32()? != VERSION {
+        bail!("only files written by Swirrel can be read");
+    }
+    f.take(8 + 1 + 36)?;
+    f.skip_meta()?;
+    let mut out = vec![];
+    for _ in 0..f.u32()? {
+        let name = f.str()?;
+        let kind = f.str()?;
+        f.str()?;
+        let [_, _, end] = [f.i64()?, f.i64()?, f.i64()?];
+        if names.contains(&name.as_str()) {
+            let parts = match kind.as_str() {
+                "Tree_float_5_4_3_HalfFloat" => 1,
+                "Tree_vec3s_5_4_3_HalfFloat" => 3,
+                _ => bail!("only files written by Swirrel can be read"),
+            };
+            out.push(read_grid(&mut f, name, parts)?);
+        }
+        f = In(bytes.get(usize::try_from(end)?..).context("the file ends too soon")?);
+    }
+    Ok(out)
+}
+
+fn read_grid(f: &mut In, name: String, parts: usize) -> Result<Loaded> {
+    if f.u32()? != COMPRESS {
+        bail!("only files written by Swirrel can be read");
+    }
+    f.skip_meta()?;
+    if f.str()? != "UniformScaleTranslateMap" {
+        bail!("only files written by Swirrel can be read");
+    }
+    let centre = f.f64s()?;
+    let voxel = f.f64s()?[0];
+    f.take(24 * 4)?;
+    f.take(4 + 4 * parts)?;
+    let (tiles, children) = (f.u32()?, f.u32()?);
+    if tiles != 0 {
+        bail!("only files written by Swirrel can be read");
+    }
+    let place = |i: usize, bits: usize| [i >> (2 * bits), i >> bits & ((1 << bits) - 1), i & ((1 << bits) - 1)];
+    let mut corners = vec![];
+    for _ in 0..children {
+        let root = [f.u32()?, f.u32()?, f.u32()?].map(|k| k as usize);
+        for upper in f.node(5)? {
+            let u = place(upper, 5);
+            let lowers = f.node(4)?;
+            for lower in &lowers {
+                let l = place(*lower, 4);
+                corners.push(std::array::from_fn(|a| root[a] + u[a] * 128 + l[a] * 8));
+            }
+            f.take(lowers.len() * 64)?;
+        }
+    }
+    // Find where each leaf's block starts, then unpack them side by side.
+    let mut blocks = vec![];
+    for at in corners {
+        let on = f.mask(8)?;
+        if f.u8()? != 0 {
+            bail!("only files written by Swirrel can be read");
+        }
+        let len = f.i64()?;
+        blocks.push((at, on, len > 0, f.take(usize::try_from(len.unsigned_abs())?)?));
+    }
+    let leaves = blocks
+        .into_par_iter()
+        .map(|(at, on, packed, body)| {
+            let mut raw = Vec::with_capacity(on.len() * 2 * parts);
+            if packed {
+                ZlibDecoder::new(body).take(LEAF as u64 * 8).read_to_end(&mut raw)?;
+            } else {
+                raw.extend_from_slice(body);
+            }
+            if raw.len() != on.len() * 2 * parts {
+                bail!("the file is damaged");
+            }
+            let mut values = vec![[0.0; 3]; LEAF];
+            for (i, v) in on.iter().zip(raw.chunks_exact(2 * parts)) {
+                (0..parts).for_each(|c| values[*i][c] = f16::from_le_bytes([v[c * 2], v[c * 2 + 1]]).to_f32());
+            }
+            Ok((at, values))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Loaded { name, voxel, origin: centre.map(|c| c - 0.5 * voxel), parts, leaves })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_can_be_read_back() {
+        // Long enough to need more than one branch at every level of the tree.
+        let dims = [300, 20, 11];
+        let place = |i: usize| [i % 300, i / 300 % 20, i / 6000];
+        let density = |i: usize| if i.is_multiple_of(7) { (i % 1000) as f32 * 0.25 } else { 0.0 };
+        let velocity = |i: usize| place(i).map(|c| c as f32 - 4.0);
+        let grid = |name, data| Grid { name, dims, voxel: 0.05, origin: [-1.0, 2.0, 0.5], data, threshold: 1e-3 };
+        let bytes = encode(&[grid("density", Data::Float(&density)), grid("velocity", Data::Vec3(&velocity))]);
+        let got = read(&bytes, &["velocity", "density"]).unwrap();
+        for (g, parts) in got.iter().zip([1, 3]) {
+            assert_eq!(g.parts, parts);
+            assert!((g.voxel - 0.05).abs() < 1e-12 && (0..3).all(|a| (g.origin[a] - [-1.0, 2.0, 0.5][a]).abs() < 1e-9));
+            assert_eq!(g.reach(), [304, 24, 16]);
+            let mut all = vec![[0.0f32; 3]; 300 * 20 * 11];
+            g.each(|[x, y, z], v| all[x + 300 * (y + 20 * z)] = v);
+            for (i, v) in all.iter().enumerate() {
+                assert_eq!(*v, if parts == 1 { [density(i), 0.0, 0.0] } else { velocity(i) });
+            }
+        }
+        assert_eq!(read(&bytes, &["density"]).unwrap().len(), 1);
+        for cut in (0..bytes.len()).step_by(997) {
+            assert!(read(&bytes[..cut], &["density", "velocity"]).is_err());
+        }
+        assert!(read(b"hello, this is some other file", &[]).is_err());
+    }
 }

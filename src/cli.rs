@@ -114,6 +114,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<Outcome> {
         Some("render") => render(&a, project()?)?,
         Some("film") => film(&a, project()?)?,
         Some("bench") => bench(&a)?,
+        // Started by the Blender add-on, which talks to it over a pipe.
+        Some("blender") => crate::blender::serve()?,
         Some(f) if Path::new(f).is_file() => return Ok(Outcome::OpenApp(Some(f.into()))),
         Some(f) => bail!("'{f}' is not a command or a file. Try --help"),
     }
