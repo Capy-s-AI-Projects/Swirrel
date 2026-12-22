@@ -59,6 +59,44 @@ jobs:
           name: renders-metal
           path: renders
 
+  blender:
+    name: Render engine in Blender (Metal)
+    needs: mac
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Swirrel-mac-arm64
+      - name: Install Blender and Swirrel
+        run: |
+          ditto -x -k Swirrel-*-mac-arm64.zip .
+          brew install --cask blender
+          /Applications/Blender.app/Contents/MacOS/Blender --version | head -1
+      - name: Bake and draw with the app
+        run: |
+          app=Swirrel.app/Contents/MacOS/swirrel
+          $app bake campfire --frames 40 --resolution 64 -o bakes
+          $app bake "dam break" --frames 24 --resolution 64 -o bakes
+          $app render campfire --frame 40 --resolution 64 --size 320x240 -o fire.png
+          $app render "dam break" --frame 24 --resolution 64 --size 320x240 -o water.png
+      - name: Render with EEVEE and Cycles drawing the rest
+        env:
+          SWIRREL_APP: ${{ github.workspace }}/Swirrel.app/Contents/MacOS/swirrel
+        run: |
+          blender=/Applications/Blender.app/Contents/MacOS/Blender
+          check() { $blender --background --factory-startup --python-exit-code 1 --python tools/check_render.py -- "$@"; }
+          for rest in EEVEE CYCLES; do
+            check bakes/campfire 38 engine $rest fire.png
+            check bakes/dam_break 22 engine $rest water.png
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renders-engine
+          path: engine
+
   linux:
     name: Linux (software Vulkan)
     runs-on: ubuntu-24.04
