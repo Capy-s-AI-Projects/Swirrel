@@ -321,11 +321,11 @@ impl Clip {
                 frames.last().context("the file is damaged")?.tris.clone()
             } else {
                 let b = take((nt as usize).checked_mul(12).context("the file is damaged")?)?;
-                Arc::new(b.chunks_exact(12).map(|t| std::array::from_fn(|i| word(&t[i * 4..i * 4 + 4]))).collect::<Vec<[u32; 3]>>())
+                Arc::new(b.as_chunks::<12>().0.iter().map(|t| std::array::from_fn(|i| word(&t[i * 4..i * 4 + 4]))).collect::<Vec<[u32; 3]>>())
             };
             let b = take(nv.checked_mul(12).context("the file is damaged")?)?;
             let verts: Vec<Vec3> =
-                b.chunks_exact(12).map(|v| Vec3::from(std::array::from_fn(|i| f32::from_bits(word(&v[i * 4..i * 4 + 4]))))).collect();
+                b.as_chunks::<12>().0.iter().map(|v| Vec3::from(std::array::from_fn(|i| f32::from_bits(word(&v[i * 4..i * 4 + 4]))))).collect();
             if tris.iter().flatten().any(|&i| i as usize >= nv) || verts.iter().any(|v| !v.is_finite()) {
                 bail!("the file is damaged");
             }
