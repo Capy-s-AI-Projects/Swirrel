@@ -12,7 +12,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 2, 0),
+    "version": (0, 2, 2),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -228,15 +228,17 @@ def import_bake(context, manifest_path, start=None):
 
     volume = bpy.data.volumes.new(info["name"])
     volume.filepath = first
+    # Grid names are only known once a file is read. Read it before this becomes a sequence: a sequence
+    # looks for frame 0 until Blender next updates, and showed nothing after failing to find it.
+    if info["velocity"] and volume.grids.load():
+        volume.velocity_grid = "velocity"
+        volume.velocity_unit = "SECOND"
+    volume.grids.unload()
     volume.is_sequence = info["frames"] > 1
     volume.frame_start = start
     volume.frame_duration = info["frames"]
     volume.frame_offset = 0
     volume.sequence_mode = "CLIP"
-    # Grid names are only known once the first file is read.
-    if info["velocity"] and volume.grids.load():
-        volume.velocity_grid = "velocity"
-        volume.velocity_unit = "SECOND"
     cache = bpy.data.objects.new(info["name"], volume)
     context.collection.objects.link(cache)
 
@@ -363,6 +365,15 @@ class SWIRREL_OT_send(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def latest_export():
+    """Swirrel's newest export, or None before the first one."""
+    try:
+        with open(LATEST, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 class SWIRREL_OT_fetch(bpy.types.Operator):
     """Add Swirrel's latest export to this scene"""
 
@@ -370,17 +381,40 @@ class SWIRREL_OT_fetch(bpy.types.Operator):
     bl_label = "Bring in simulation"
     bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context):
+        if latest_export() is None:
+            cls.poll_message_set("Export from Swirrel first: Export > Blender")
+            return False
+        return True
+
     def execute(self, context):
-        try:
-            with open(LATEST, encoding="utf-8") as f:
-                manifest = f.read().strip()
-            import_bake(context, manifest)
-        except FileNotFoundError:
-            self.report({"ERROR"}, "Nothing to bring in yet. Export from Swirrel first")
+        manifest = latest_export()
+        if not os.path.isfile(manifest):
+            self.report({"ERROR"}, f"The latest export is no longer at {manifest}. Export it again from Swirrel")
             return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        try:
+            item = import_bake(context, manifest)
+            with open(manifest, encoding="utf-8") as f:
+                frames = json.load(f)["frames"]
         except (OSError, ValueError, KeyError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        # Leave it selected, like anything else added in Blender.
+        layer = context.view_layer
+        layer.update()
+        if item.name in layer.objects:
+            for other in list(context.selected_objects):
+                other.select_set(False)
+            item.select_set(True)
+            layer.objects.active = item
+        first = context.scene.frame_start
+        last = first + frames - 1
+        if not first <= context.scene.frame_current <= last:
+            context.scene.frame_set(first)
+        self.report({"INFO"}, f"Added {item.name}, frames {first} to {last}")
         return {"FINISHED"}
 
 
@@ -394,6 +428,9 @@ class SWIRREL_PT_panel(bpy.types.Panel):
         column = self.layout.column()
         column.operator(SWIRREL_OT_send.bl_idname, icon="EXPORT")
         column.operator(SWIRREL_OT_fetch.bl_idname, icon="IMPORT")
+        manifest = latest_export()
+        name = os.path.basename(os.path.dirname(manifest)) if manifest else ""
+        column.label(text=f"Latest: {name}" if manifest else "Export from Swirrel first")
 
 
 CLASSES = (SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_PT_panel)

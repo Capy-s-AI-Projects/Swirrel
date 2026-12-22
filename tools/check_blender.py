@@ -12,6 +12,12 @@ runpy.run_path(os.path.join(folder, "open_in_blender.py"), run_name="__main__")
 
 scene = bpy.context.scene
 print("objects", sorted((o.name, o.type) for o in scene.objects))
+# The fluid must show at once, not only after the first change of frame.
+graph = bpy.context.evaluated_depsgraph_get()
+for item in scene.objects:
+    if item.type == "VOLUME":
+        grids = item.evaluated_get(graph).data.grids
+        assert grids.load(), grids.error_message
 scene.frame_set(frame)
 graph = bpy.context.evaluated_depsgraph_get()
 for item in scene.objects:

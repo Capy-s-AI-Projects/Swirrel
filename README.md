@@ -73,7 +73,7 @@ Send it again after changing it and Swirrel updates.
 **To Blender:** **Export > Blender** simulates every frame, more carefully than the live preview, into an
 OpenVDB sequence. **Export and open** starts Blender with the volume or liquid surface, material,
 camera, light and timing already set up. To add it to the scene you have open, press
-**Bring in simulation** in the Swirrel tab.
+**Bring in simulation** in the Swirrel tab. It adds the latest finished export, not the live preview.
 
 Smoke and fire arrive as `density`, `temperature` and `flame`, liquid as `surface`, both with
 `velocity` for motion blur. Objects the fluid hits are not exported.
