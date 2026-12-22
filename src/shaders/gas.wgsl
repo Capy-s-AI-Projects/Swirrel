@@ -44,6 +44,11 @@ fn is_wall(c: vec3<i32>) -> bool {
     if (c.z < 0) { bit = 4u; } else if (c.z >= d.z) { bit = 5u; }
     return bit < 6u && ((S.open_walls >> bit) & 1u) == 0u;
 }
+// Past an open wall. The air out there is still and empty: if it kept the speed of the air inside,
+// any inflow would feed itself and end up as a gale through the whole domain.
+fn from_outdoors(x: vec3<f32>) -> bool {
+    return (any(x < vec3(0.0)) || any(x > vec3<f32>(S.dims))) && !is_wall(vec3<i32>(floor(x)));
+}
 fn outside(c: vec3<i32>) -> bool { return any(c < vec3(0)) || any(c >= vec3<i32>(S.dims)); }
 fn solid_at(c: vec3<i32>) -> bool {
     return S.collider_count > 0u && !outside(c) && cell[at(vec3<u32>(c))] == SOLID;
@@ -160,7 +165,8 @@ fn move_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id > S.dims)) { return; }
     var v: vec3<f32>;
     for (var a = 0; a < 3; a++) {
-        v[a] = velocity(trace(vec3<f32>(id) + 0.5 - 0.5 * axis(a), 1.0))[a];
+        let origin = trace(vec3<f32>(id) + 0.5 - 0.5 * axis(a), 1.0);
+        v[a] = select(velocity(origin)[a], 0.0, from_outdoors(origin));
     }
     textureStore(out, id, vec4(v, 0.0));
 }
@@ -176,7 +182,9 @@ fn fix_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var a = 0; a < 3; a++) {
             let x = vec3<f32>(id) + 0.5 - 0.5 * axis(a);
             let there = textureSampleLevel(tmp_in, clamped, (trace(x, -1.0) + 0.5 * axis(a)) / n, 0.0)[a];
-            let b = vec3<i32>(floor(trace(x, 1.0) + 0.5 * axis(a) - 0.5));
+            let origin = trace(x, 1.0);
+            if (from_outdoors(origin)) { continue; }
+            let b = vec3<i32>(floor(origin + 0.5 * axis(a) - 0.5));
             var lo = 1e9; var hi = -1e9;
             for (var k = 0u; k < 8u; k++) {
                 let q = clamp(b + vec3<i32>(vec3(k & 1u, (k >> 1u) & 1u, k >> 2u)), vec3(0), top);
@@ -193,10 +201,7 @@ fn fix_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
 fn active_tile(id: vec3<u32>) -> bool { return textureLoad(occ_in, min(id, S.dims - 1u) / TILE, 0).w > EMPTY; }
 
 fn scalars(x: vec3<f32>) -> vec4<f32> {
-    // Nothing flows in through an open wall.
-    if (any(x < vec3(0.0)) || any(x > vec3<f32>(S.dims))) {
-        if (!is_wall(vec3<i32>(floor(x)))) { return vec4(0.0); }
-    }
+    if (from_outdoors(x)) { return vec4(0.0); }
     return textureSampleLevel(scal_in, clamped, x / vec3<f32>(S.dims), 0.0);
 }
 

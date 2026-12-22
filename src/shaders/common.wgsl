@@ -102,6 +102,10 @@ fn emitter_mask(e: Emitter, x: vec3<f32>) -> f32 {
     return m;
 }
 
+fn swirl(p: vec3<f32>, shift: f32) -> vec3<f32> {
+    return textureSampleLevel(noise_tex, wrap, p + vec3(shift, shift * 0.5, -shift), 0.0).xyz;
+}
+
 // Acceleration from force nodes, given the velocity already there.
 fn forces_at(x: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     var a = vec3(0.0);
@@ -112,9 +116,11 @@ fn forces_at(x: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
             case 0u: { a += (f.dir - v) * f.strength; }
             case 1u: {
                 let p = x / (f.scale * 4.0);
-                let t = S.time * f.speed * 0.1;
-                a += f.strength * (textureSampleLevel(noise_tex, wrap, p + vec3(t, 0.0, -t), 0.0).xyz
-                    + 0.5 * textureSampleLevel(noise_tex, wrap, p * 2.03 + vec3(0.3, t * 1.7, t), 0.0).xyz);
+                // Two patterns turn into each other in place. Sliding one pattern along instead would
+                // push whatever sits still, such as a flame, the same way for seconds.
+                let c = cos(f.speed); let s = sin(f.speed);
+                a += f.strength * (swirl(p, 0.0) * c + swirl(p, 0.37) * s
+                    + 0.5 * (swirl(p * 2.03, 0.61) * cos(f.speed * 1.7) + swirl(p * 2.03, 0.83) * sin(f.speed * 1.7)));
             }
             case 2u: {
                 let axis = normalize(f.dir + vec3(0.0, 0.0, 1e-6));

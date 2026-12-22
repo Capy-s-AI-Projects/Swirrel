@@ -601,6 +601,15 @@ impl Eval<'_> {
         self.v_at(id, key, self.time)
     }
 
+    /// A speed added up since the start, so changing it over time never makes a pattern jump.
+    fn travelled(&self, id: NodeId, key: &str) -> f32 {
+        if self.g.link_into(id, key).is_none() {
+            return self.f(id, key) * self.time;
+        }
+        let frames = (self.time / self.dt).round() as u32;
+        (0..frames).map(|i| self.f_at(id, key, i as f32 * self.dt) * self.dt).sum()
+    }
+
     fn on(&self, id: NodeId, key: &str) -> bool {
         self.g.value(id, key) == Value::Bool(true)
     }
@@ -687,7 +696,7 @@ impl Eval<'_> {
         Some(match self.g.nodes[&id].kind {
             NodeType::Wind => Force { dir: self.v(id, "velocity"), ..base },
             NodeType::Turbulence => {
-                Force { kind: ForceKind::Turbulence, scale: self.f(id, "scale"), speed: self.f(id, "speed"), ..base }
+                Force { kind: ForceKind::Turbulence, scale: self.f(id, "scale"), speed: 2.0 * self.travelled(id, "speed"), ..base }
             }
             NodeType::Vortex => Force {
                 kind: ForceKind::Vortex, pos: self.v(id, "pos"), dir: self.v(id, "axis"), radius: self.f(id, "radius"),

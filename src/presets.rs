@@ -112,9 +112,9 @@ fn campfire(b: &mut Build) {
 
 fn explosion(b: &mut Build) {
     let shape = node!(b, 0, Sphere, pos: [0.0, 0.0, 0.35], radius: 0.3);
-    let blast = node!(b, 1, Emitter, fuel: 4.0, temperature: 2.0, rate: 60.0, noise: 0.8, noise_scale: 0.16, length: 0.12);
-    let air = node!(b, 1, Turbulence, strength: 6.0, scale: 0.4, speed: 1.0);
-    let gas = node!(b, 2, Gas, size: [4.0, 4.0, 4.0], buoyancy: 3.5, weight: 0.1, soot: 0.8, burn_rate: 5.0, heat: 0.7, expansion: 1.6, vorticity: 0.9, cooling: 1.6, dissipation: 0.12, drag: 0.3);
+    let blast = node!(b, 1, Emitter, fuel: 5.0, temperature: 2.0, rate: 60.0, noise: 0.8, noise_scale: 0.16, length: 0.12);
+    let air = node!(b, 1, Turbulence, strength: 2.5, scale: 0.4, speed: 1.0);
+    let gas = node!(b, 2, Gas, size: [4.0, 4.0, 4.0], buoyancy: 5.0, weight: 0.15, soot: 0.8, burn_rate: 3.5, heat: 0.7, expansion: 1.0, vorticity: 0.3, cooling: 0.5, dissipation: 0.45, drag: 1.0);
     let look = node!(b, 3, GasLook, density: 9.0, flame: 6.0, kelvin: 1350.0, color: [0.4, 0.37, 0.35]);
     let out = node!(b, 4, Output, sun: 5.0, ambient: 0.7);
     b.link(shape, blast, "shape");

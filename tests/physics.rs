@@ -67,6 +67,41 @@ fn hot_smoke_rises_and_goes_around_the_ball() {
     assert_eq!(late[c[0] + d[0] as usize * (c[1] + d[1] as usize * c[2])][0], f16::ZERO, "smoke inside the ball");
 }
 
+/// Air drawn in through open walls once kept its speed, so a hot fire slowly raised a gale.
+#[test]
+fn long_hot_fires_do_not_raise_a_wind() {
+    let mut p = preset("Campfire", 40.0);
+    set(&mut p, |k| k == NodeType::Emitter, "fuel", Value::Float(20.0));
+    set(&mut p, |k| k == NodeType::Emitter, "temperature", Value::Float(10.0));
+    let mut run = Run::new(p);
+    let late = run.to(120);
+    let Simulation::Gas(g) = &run.r.sim else { unreachable!() };
+    let v = run.gpu.read_volume(g.velocity()).unwrap();
+    let mean = |c: usize| total(&v, c) / v.len() as f64;
+    println!("mean wind {:.2} {:.2} {:.2} m/s, heat at {:.2} of the height", mean(0), mean(1), mean(2), run.height(&late, 1));
+    assert!(mean(0).abs() < 0.4 && mean(1).abs() < 0.4 && mean(2) > -0.1);
+    assert!(run.height(&late, 1) > 0.3, "the fire was blown down");
+}
+
+/// Turbulence should ruffle a flame where it stands, not carry it off, whatever its settings.
+#[test]
+fn turbulence_does_not_carry_the_flame_away() {
+    for (strength, speed) in [(0.5, 1.0), (3.0, 0.2), (3.0, 1.0)] {
+        let mut p = preset("Campfire", 40.0);
+        set(&mut p, |k| k == NodeType::Turbulence, "strength", Value::Float(strength));
+        set(&mut p, |k| k == NodeType::Turbulence, "speed", Value::Float(speed));
+        let mut run = Run::new(p);
+        let v = run.to(90);
+        let [nx, ny, _] = run.r.sim.field().dims.map(|n| n as usize);
+        let heat = total(&v, 1);
+        let mean = |f: &dyn Fn(usize) -> usize| v.iter().enumerate().map(|(i, s)| s[1].to_f64() * (f(i) as f64 + 0.5)).sum::<f64>() / heat;
+        let (x, y) = (mean(&|i| i % nx) / nx as f64 - 0.5, mean(&|i| i / nx % ny) / ny as f64 - 0.5);
+        println!("strength {strength}, speed {speed}: heat is off centre by {x:.3} {y:.3} of the width");
+        assert!(x.hypot(y) < 0.1, "blown aside");
+        assert!(run.height(&v, 1) > 0.12, "pressed down");
+    }
+}
+
 #[test]
 fn projected_flow_is_divergence_free() {
     let mut p = preset("Smoke Column", 48.0);
