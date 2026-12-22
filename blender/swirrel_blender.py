@@ -950,7 +950,8 @@ class SwirrelRenderEngine(bpy.types.RenderEngine):
         made = helper.ask(job, self.test_break, progress)
         SESSION.copied = scene.name_full
 
-        size = (self.resolution_x, self.resolution_y)
+        # Blender's own numbers leave out the border.
+        size = (crop[2] - crop[0], crop[3] - crop[1])
         result = self.begin_result(0, 0, *size, layer=layer.name)
         result.load_from_file(made["picture"])
         if fluids:

@@ -62,11 +62,12 @@ def render(tag, start, count=1):
     for frame in range(start, start + count):
         path = scene.render.frame_path(frame=frame)
         image = bpy.data.images.load(path)
-        pixels = np.empty(SIZE[0] * SIZE[1] * 4, np.float32)
+        w, h = image.size
+        pixels = np.empty(w * h * 4, np.float32)
         image.pixels.foreach_get(pixels)
         bpy.data.images.remove(image)
         os.remove(path)
-        made.append(pixels.reshape(SIZE[1], SIZE[0], 4)[::-1])
+        made.append(pixels.reshape(h, w, 4)[::-1])
     return made
 
 
@@ -122,6 +123,11 @@ behind = centre - to_eye.normalized() * wide * 0.62 + aside * wide * 0.2 + Vecto
 thing(bpy.ops.mesh.primitive_uv_sphere_add, (0.7, 0.7, 0.7), behind, radius=wide * 0.12)
 
 with_fluid = render("objects", first, FRAMES)
+edges = scene.render
+edges.use_border = edges.use_crop_to_border = True
+edges.border_min_x, edges.border_min_y, edges.border_max_x, edges.border_max_y = 0.25, 0.25, 0.75, 0.75
+[part] = render("part", last)
+edges.use_border = False
 for item in list(scene.objects):
     if item == fluid or item.type == "VOLUME":
         bpy.data.objects.remove(item)
@@ -133,6 +139,10 @@ assert np.isfinite(picture).all(), "the picture has holes in it"
 moved = [np.abs(a - b)[..., :3].max(-1) for a, b in zip(with_fluid, with_fluid[1:])]
 print("pixels that change from frame to frame", [int((m > 0.02).sum()) for m in moved])
 assert all((m > 0.02).sum() > 50 for m in moved), "the fluid does not move"
+w, h = SIZE
+off = np.abs(picture[h // 4:h * 3 // 4, w // 4:w * 3 // 4] - part)[..., :3].mean()
+print("difference inside a render border", off.round(4))
+assert off < 0.02, "a render border draws something else"
 changed = np.abs(picture - without)[..., :3].max(-1) > 0.05
 print("pixels the fluid changes", int(changed.sum()))
 assert 200 < changed.sum() < changed.size * 0.8, "the fluid is missing, or everywhere"
