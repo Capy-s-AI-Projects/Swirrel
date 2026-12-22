@@ -124,7 +124,7 @@ fn emit(@builtin(global_invocation_id) id: vec3<u32>) {
                 slot = atomicAdd(&counter.made, 1);
                 if (slot >= counter.max) { atomicSub(&counter.made, 1); return; }
             }
-            particles[slot] = Particle(x, 1.0, e.vel, 0.0, vec4(0.0), vec4(0.0));
+            particles[slot] = Particle(x, 1.0, e.vel + shape_velocity(e.shape, world), 0.0, vec4(0.0), vec4(0.0));
         }
         return;
     }

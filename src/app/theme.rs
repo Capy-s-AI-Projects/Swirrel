@@ -11,6 +11,11 @@ pub const FIELD: Color32 = Color32::from_rgb(44, 44, 49);
 pub const LINE: Color32 = Color32::from_rgb(50, 50, 55);
 pub const TEXT: Color32 = Color32::from_rgb(222, 222, 226);
 pub const MUTED: Color32 = Color32::from_rgb(140, 140, 148);
+/// Blender's colours for animation: the playhead, picked keys, keyed settings.
+pub const PLAYHEAD: Color32 = Color32::from_rgb(71, 114, 179);
+pub const PICKED: Color32 = Color32::from_rgb(255, 190, 50);
+pub const ANIMATED: Color32 = Color32::from_rgb(62, 104, 42);
+pub const KEYED: Color32 = Color32::from_rgb(138, 122, 34);
 pub const WARN: Color32 = Color32::from_rgb(240, 190, 80);
 
 pub fn socket(s: Socket) -> Color32 {

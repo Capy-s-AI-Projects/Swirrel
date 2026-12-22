@@ -1,17 +1,22 @@
 //! The window: viewport, node graph, inspector, playback and export.
 
 mod graph_view;
+mod inbox;
 mod input;
 mod inspector;
 mod theme;
+mod timeline;
+mod transform;
 mod viewport;
 
 use crate::export::{Bake, blender};
 use crate::gpu::{Gpu, device_descriptor};
 use crate::graph::{Graph, Issue, MeshCache, NodeType, Value};
+use crate::keys::Moment;
 use crate::project::Project;
 use crate::render::{Camera, Renderer};
 use crate::scene::{Look, Scene};
+use crate::sim::cache::Cache;
 use crate::sim::{Runner, Simulation};
 use anyhow::{Result, anyhow};
 use eframe::egui::{
@@ -21,8 +26,10 @@ use eframe::egui::{
 use graph_view::GraphView;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
+use std::time::{Instant, SystemTime};
+use timeline::Timeline;
+use transform::{Mode, Transform};
 
 /// Opens the window. `file` is a project to start with.
 pub fn run(file: Option<PathBuf>) -> Result<()> {
@@ -58,6 +65,8 @@ struct Settings {
     velocity: bool,
     looping: bool,
     show_graph: bool,
+    /// When objects from Blender were last picked up.
+    inbox: SystemTime,
 }
 
 impl Default for Settings {
@@ -69,6 +78,7 @@ impl Default for Settings {
             velocity: true,
             looping: true,
             show_graph: true,
+            inbox: SystemTime::now(),
         }
     }
 }
@@ -108,6 +118,14 @@ struct App {
     issues: Vec<Issue>,
     problem: Option<String>,
     playing: bool,
+    /// The frame asked for, and the one on screen. They differ while the simulation catches up.
+    playhead: u32,
+    shown: u32,
+    cache: Cache,
+    /// Whether the run so far matches the current settings from its first frame.
+    clean: bool,
+    /// The graph and frame rate last simulated, to notice edits.
+    given: (Graph, f32),
     restart: bool,
     clock: f32,
     speed: f32,
@@ -115,10 +133,16 @@ struct App {
     quality: Quality,
 
     view: GraphView,
+    viewport: Rect,
+    timeline: Timeline,
+    transform: Option<Transform>,
+    inbox: mpsc::Receiver<PathBuf>,
     export: Export,
     leaving: Option<Leaving>,
     quitting: bool,
     title: String,
+    /// Adding the panel to Blender, while that runs.
+    installing: Option<mpsc::Receiver<Result<()>>>,
     toast: Option<(String, Instant)>,
 }
 
@@ -153,6 +177,7 @@ const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S)
 const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const EXPORT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
+const GRAPH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 
@@ -163,10 +188,11 @@ impl App {
         let gpu = Gpu::new(state.device.clone(), state.queue.clone(), &state.adapter.get_info());
         let renderer = Renderer::new(&gpu, [64, 64]);
         let texture = state.renderer.write().register_native_texture(&gpu.device, &renderer.image_view, wgpu::FilterMode::Linear);
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_else(Settings::default);
         let project = crate::presets::load("Campfire").unwrap();
         let mut app = Self {
             gpu,
+            inbox: inbox::watch(cc.egui_ctx.clone(), settings.inbox),
             settings,
             saved: project.clone(),
             settled: project.graph.clone(),
@@ -182,16 +208,25 @@ impl App {
             issues: vec![],
             problem: None,
             playing: true,
+            playhead: 1,
+            shown: 0,
+            cache: Cache::default(),
+            clean: true,
+            given: Default::default(),
             restart: true,
             clock: 0.0,
             speed: 0.0,
             drawn: None,
             quality: Quality { scale: 1.0, slow: 0, smooth: 0, patience: 90 },
             view: GraphView::default(),
+            viewport: Rect::NOTHING,
+            timeline: Timeline::default(),
+            transform: None,
             export: Export::Closed,
             leaving: None,
             quitting: false,
             title: String::new(),
+            installing: None,
             toast: None,
         };
         if let Some(f) = file {
@@ -225,6 +260,9 @@ impl App {
         self.undo.clear();
         self.redo.clear();
         self.view = GraphView::default();
+        self.timeline = Timeline::default();
+        self.transform = None;
+        self.playhead = 1;
         self.restart = true;
         self.playing = true;
     }
@@ -294,7 +332,7 @@ impl App {
 
     /// Records an undo step once an edit has finished, so one drag is one step.
     fn track_edits(&mut self, ctx: &egui::Context) {
-        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused() || self.transform.is_some() || self.view.busy();
         if !busy && self.project.graph != self.settled {
             let before = std::mem::replace(&mut self.settled, self.project.graph.clone());
             self.undo.push(before);
@@ -332,27 +370,105 @@ impl App {
         if hit(&EXPORT) {
             self.open_export();
         }
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.transform.is_some() || self.view.busy() {
             return;
         }
+        // Keys act on whatever is under the pointer, as in Blender.
+        let pointer = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        let over_view = self.viewport.contains(pointer);
+        let over_graph = self.settings.show_graph && self.view.area.contains(pointer);
         let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-        if key(Modifiers::SHIFT, Key::A) {
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        if key(shift, Key::A) {
             self.settings.show_graph = true;
             self.view.open_menu(ctx);
         }
-        if key(Modifiers::NONE, Key::Space) {
+        if key(none, Key::Space) {
             self.playing = !self.playing;
         }
-        if key(Modifiers::NONE, Key::R) {
-            self.restart = true;
+        for (forward, k) in [(false, Key::ArrowLeft), (true, Key::ArrowRight)] {
+            if key(shift, k) {
+                self.seek(if forward { self.project.frames } else { 1 });
+            } else if key(none, k) {
+                self.step(forward);
+            }
         }
-        if key(Modifiers::NONE, Key::G) {
+        for (forward, k) in [(false, Key::ArrowDown), (true, Key::ArrowUp)] {
+            if key(none, k) && let Some(f) = timeline::neighbour(&self.project.graph, &self.view.selected, self.playhead, forward) {
+                self.seek(f);
+            }
+        }
+        if key(Modifiers::COMMAND, Key::G) {
             self.settings.show_graph = !self.settings.show_graph;
         }
-        if key(Modifiers::NONE, Key::F) {
+        if key(none, Key::F) || key(none, Key::Home) {
             self.frame_camera();
             self.view.fit();
         }
+        if key(none, Key::X) || key(none, Key::Delete) || key(none, Key::Backspace) {
+            if self.timeline.picked.is_empty() {
+                self.view.remove_selected(&mut self.project.graph);
+            } else {
+                self.timeline.remove(&mut self.project.graph);
+            }
+        }
+        if key(shift, Key::D) || key(Modifiers::COMMAND, Key::D) {
+            self.view.duplicate(&mut self.project.graph);
+            if over_graph {
+                self.view.grab(&self.project.graph);
+            }
+        }
+        if key(Modifiers::COMMAND, Key::A) || (over_graph && key(none, Key::A)) {
+            self.view.select_all(&self.project.graph);
+        }
+        if over_graph && key(none, Key::G) {
+            self.view.grab(&self.project.graph);
+        }
+        if !over_view {
+            return;
+        }
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for (k, yaw, pitch) in [(Key::Num1, -quarter, 0.0), (Key::Num3, 0.0, 0.0), (Key::Num7, -quarter, 1.5)] {
+            if key(none, k) {
+                (self.project.camera.yaw, self.project.camera.pitch) = (yaw, pitch);
+            }
+        }
+        let at = self.now();
+        let Some(id) = self.view.focus().filter(|id| self.project.graph.nodes.contains_key(id)) else { return };
+        for (k, mode) in [(Key::G, Mode::Move), (Key::R, Mode::Turn), (Key::S, Mode::Size)] {
+            if key(none, k) && let Some(origin) = viewport::anchor(&self.project.graph, id, at, &mut self.meshes) {
+                self.transform = Transform::begin(mode, &self.project.graph, id, origin, pointer);
+            }
+        }
+        let remove = key(Modifiers::ALT, Key::I);
+        if remove || key(none, Key::I) {
+            // Where it is, how it is turned and how big it is, as Blender keys an object.
+            let kind = self.project.graph.nodes[&id].kind;
+            let own = ["pos", "rot", "scale", "radius", "stretch", "size", "height", "thickness"];
+            let channels: Vec<String> =
+                kind.spec().params.iter().filter(|p| own.contains(&p.key) && kind.animates(p)).flat_map(|p| p.channels()).collect();
+            if remove {
+                self.project.graph.remove_key(id, &channels, at, false);
+            } else if !channels.is_empty() {
+                self.project.graph.insert_key(id, &channels, at);
+                self.say(format!("Keyed {} on frame {}", kind.spec().title, self.playhead));
+            }
+        }
+    }
+
+    /// The moment the playhead is on, which is where edits and keys go.
+    fn now(&self) -> Moment {
+        Moment::frame(self.playhead, self.project.fps)
+    }
+
+    /// Stops and goes to a frame.
+    fn seek(&mut self, frame: u32) {
+        self.playing = false;
+        self.playhead = frame.clamp(1, self.project.frames);
+    }
+
+    fn step(&mut self, forward: bool) {
+        self.seek(if forward { self.playhead + 1 } else { self.playhead.saturating_sub(1) });
     }
 
     fn frame_camera(&mut self) {
@@ -366,26 +482,97 @@ impl App {
         for f in files {
             match f.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref() {
                 Some("swirrel") => self.leave(ctx, Leaving::Open(Some(f))),
-                Some("obj") => {
-                    let low = self.project.graph.nodes.values().map(|n| n.pos[1]).fold(0.0, f32::max);
-                    let id = self.project.graph.add(NodeType::Mesh, [0.0, low + 90.0]);
-                    self.project.graph.set(id, "file", Value::Text(f.display().to_string()));
-                    self.view.selected = [id].into();
-                    self.view.fit();
-                }
-                _ => self.say("Swirrel opens .swirrel projects and .obj meshes"),
+                Some("obj") => self.add_model(NodeType::Mesh, &f),
+                Some("swirmesh") => self.receive(&f),
+                _ => self.say("Swirrel opens .swirrel projects, .obj meshes and objects sent from Blender"),
             }
         }
     }
 
+    fn add_model(&mut self, kind: NodeType, file: &Path) {
+        let low = self.project.graph.nodes.values().map(|n| n.pos[1]).fold(0.0, f32::max);
+        let id = self.project.graph.add(kind, [0.0, low + 90.0]);
+        self.project.graph.set(id, "file", Value::Text(file.display().to_string()));
+        self.view.selected = [id].into();
+        self.view.fit();
+    }
+
+    /// Takes in an object from Blender: updates it where it is used, or adds it.
+    fn receive(&mut self, file: &Path) {
+        let path = file.display().to_string();
+        let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.reload(&path);
+        let clip = match self.meshes.clip(&path) {
+            Ok(c) => c,
+            Err(e) => return self.say(format!("{name} could not be read: {e}")),
+        };
+        let used = |n: &crate::graph::Node| n.values.get("file") == Some(&Value::Text(path.clone()));
+        if self.project.graph.nodes.values().any(used) {
+            return self.say(format!("{name} updated from Blender"));
+        }
+        self.add_model(NodeType::BlenderObject, file);
+        let mut text = format!("{name} arrived from Blender. Connect it to a source or a collider");
+        if clip.frames() > 1 && (clip.frames(), clip.fps) != (self.project.frames, self.project.fps) {
+            (self.project.frames, self.project.fps) = (clip.frames(), clip.fps);
+            text += &format!(". The timeline now matches Blender: {} frames at {} fps", clip.frames(), clip.fps);
+        }
+        self.say(text);
+    }
+
+    fn reload(&mut self, path: &str) {
+        self.meshes.forget(path);
+        // The graph has not changed, but what it stands for has.
+        self.given = Default::default();
+    }
+
     // --- Simulation ---
 
+    /// Moves time on, then brings the frame it asks for on screen: from the cache if it is there,
+    /// otherwise by simulating up to it.
     fn simulate(&mut self, ctx: &egui::Context) {
         let baking = matches!(self.export, Export::Running { .. });
-        let fps = self.project.fps;
-        let frame = if self.restart { 0 } else { self.runner.as_ref().map_or(0, |r| r.frame) };
-        let time = frame.saturating_sub(!self.playing as u32) as f32 / fps;
-        let scene = match self.project.graph.evaluate(time, fps, &mut self.meshes) {
+        let (fps, last) = (self.project.fps, self.project.frames);
+        self.playhead = self.playhead.clamp(1, last);
+
+        let head = self.runner.as_ref().map_or(0, |r| r.frame);
+        let mut edited = false;
+        if self.given.0 != self.project.graph || self.given.1 != fps {
+            let first = if self.given.1 != fps { Some(1) } else { self.given.0.first_change(&self.project.graph, fps, head.max(self.cache.last())) };
+            // A change further on than anything simulated so far still has to be noticed below.
+            edited = first.is_some() || self.given.0.physics() != self.project.graph.physics();
+            self.given = (self.project.graph.clone(), fps);
+            if let Some(first) = first {
+                self.cache.clear_from(first, self.shown);
+                self.clean &= head < first;
+                // Playing a kept run, or sitting on the first frame, the edit shows from the start.
+                // Otherwise it joins the simulation as it runs.
+                if (self.playing && self.shown != head) || self.shown <= 1 {
+                    self.playhead = if self.playing { 1 } else { self.playhead };
+                    self.restart = true;
+                }
+            }
+        }
+
+        if self.playing && !baking {
+            let dt = ctx.input(|i| i.unstable_dt).min(0.1);
+            self.clock += dt;
+            self.quality.update(dt);
+            if self.shown == self.playhead && !self.restart && self.clock >= 1.0 / fps {
+                self.clock = (self.clock - 1.0 / fps).min(1.0 / fps);
+                let took = ctx.input(|i| i.unstable_dt).max(1e-3);
+                self.speed += ((1.0 / took).min(fps) - self.speed) * 0.05;
+                if self.playhead < last {
+                    self.playhead += 1;
+                } else if self.settings.looping {
+                    self.playhead = 1;
+                    self.restart = !self.cache.complete(last);
+                } else {
+                    self.playing = false;
+                }
+            }
+        }
+
+        let scene = match self.project.graph.evaluate(Moment::frame(self.playhead, fps).time, fps, &mut self.meshes) {
             Ok((s, issues)) => {
                 self.issues = issues;
                 s
@@ -397,65 +584,72 @@ impl App {
                 return;
             }
         };
-        let edited = self.scene.as_ref() != Some(&scene);
-        let dragging = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
-        let mut single = false;
 
+        let dragging = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused() || self.transform.is_some();
         let stale = self.runner.as_ref().is_none_or(|r| r.needs_rebuild(&scene));
         if stale && dragging && self.runner.is_some() {
             // Wait for the drag or typing to end before rebuilding the grid. The old one stays on screen.
             return;
         }
         // A grid that failed to build is not retried until something changes.
-        if (stale && (edited || self.problem.is_none())) || self.restart {
-            let built = match &mut self.runner {
-                Some(r) => r.reset(&self.gpu, &scene),
-                None => Runner::new(&self.gpu, &scene).map(|r| self.runner = Some(r)),
-            };
-            self.restart = false;
-            self.clock = 0.0;
-            self.problem = built.err().map(|e| format!("{e:#}"));
-            // Show the starting state even when paused.
-            single = true;
-        } else if stale {
+        if stale && !edited && !self.restart && self.problem.is_some() {
             return;
         }
-        if self.problem.is_some() && !stale {
-            self.problem = None;
+        // Stepping or scrubbing always shows what an export would, so a run edited midway starts over.
+        let astray = head > self.playhead || (!self.playing && !self.clean);
+        let behind = astray && !self.cache.has(self.playhead) && self.shown != self.playhead;
+        if stale || self.restart || behind {
+            if stale {
+                self.playhead = 1;
+                self.cache.clear_from(0, 0);
+            }
+            let first = self.project.graph.evaluate(0.0, fps, &mut self.meshes).map_or(scene.clone(), |s| s.0);
+            let built = match &mut self.runner {
+                Some(r) => r.reset(&self.gpu, &first),
+                None => Runner::new(&self.gpu, &first).map(|r| self.runner = Some(r)),
+            };
+            self.restart = false;
+            self.clean = true;
+            self.clock = 0.0;
+            self.shown = 0;
+            self.problem = built.err().map(|e| format!("{e:#}"));
         }
         let Some(r) = self.runner.as_mut().filter(|r| !r.needs_rebuild(&scene)) else {
             self.scene = Some(scene);
             return;
         };
-
-        if self.playing && !baking {
-            let dt = ctx.input(|i| i.unstable_dt).min(0.1);
-            self.clock += dt;
-            self.quality.update(dt);
-            if self.settings.looping && r.frame >= self.project.frames {
-                self.restart = true;
-            } else if r.frame >= self.project.frames {
-                self.playing = false;
-            }
+        if self.problem.is_some() && !stale && edited {
+            self.problem = None;
         }
-        let due = self.playing && !baking && self.clock >= 1.0 / fps;
-        if (due || single) && !self.restart {
-            if due {
-                self.clock = (self.clock - 1.0 / fps).min(1.0 / fps);
-                let took = ctx.input(|i| i.unstable_dt).max(1e-3);
-                self.speed += ((1.0 / took).min(fps) - self.speed) * 0.05;
+
+        let changed = self.scene.as_ref() != Some(&scene);
+        if self.shown == self.playhead || baking {
+            if changed || edited {
+                r.refresh(&self.gpu, &scene);
+                self.drawn = None;
             }
-            if let Err(e) = r.advance(&self.gpu, &scene, false) {
+            self.scene = Some(scene);
+        } else if (r.frame == self.playhead && self.clean) || (self.cache.has(self.playhead) && !(self.playing && r.frame + 1 == self.playhead)) {
+            self.shown = self.playhead;
+            r.refresh(&self.gpu, &scene);
+            self.scene = Some(scene);
+        } else {
+            let next = match r.frame + 1 == self.playhead {
+                true => scene,
+                false => self.project.graph.evaluate(Moment::frame(r.frame + 1, fps).time, fps, &mut self.meshes).map_or(scene, |s| s.0),
+            };
+            if let Err(e) = r.advance(&self.gpu, &next, false) {
                 self.problem = Some(format!("{e:#}"));
                 self.playing = false;
             }
-            self.drawn = None;
-        } else if edited {
-            r.refresh(&self.gpu, &scene);
+            self.shown = r.frame;
+            if self.clean {
+                self.cache.store(&self.gpu, r.frame, &r.sim);
+            }
+            self.scene = Some(next);
             self.drawn = None;
         }
-        self.scene = Some(scene);
-        if self.playing || self.restart {
+        if self.playing || self.shown != self.playhead {
             ctx.request_repaint();
         }
     }
@@ -464,7 +658,7 @@ impl App {
         let (Some(r), Some(scene)) = (&self.runner, &self.scene) else { return };
         let scale = if self.playing { self.quality.scale } else { 1.0 };
         let size = [points.x, points.y].map(|p| (p * pixels_per_point * scale).round().max(8.0) as u32);
-        let state = (self.project.camera, scene.look, r.frame, size);
+        let state = (self.project.camera, scene.look, self.shown, size);
         if self.drawn == Some(state) {
             return;
         }
@@ -478,7 +672,8 @@ impl App {
                 self.texture,
             );
         }
-        self.renderer.draw(&self.gpu, &r.shared, &r.sim, &self.project.camera, &scene.look);
+        let kept = if self.shown == r.frame { None } else { self.cache.get(self.shown) };
+        self.renderer.draw_frame(&self.gpu, &r.shared, &r.sim, kept, &self.project.camera, &scene.look);
         self.drawn = Some(state);
     }
 
@@ -489,14 +684,6 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.menu_button("File", |ui| {
                 ui.set_min_width(190.0);
-                ui.menu_button("New from preset", |ui| {
-                    for p in crate::presets::all() {
-                        if ui.button(p.name).on_hover_text(p.about).clicked() {
-                            self.leave(&ctx, Leaving::Preset(p.name));
-                            ui.close();
-                        }
-                    }
-                });
                 let item = |ui: &mut Ui, text: &str, keys: &KeyboardShortcut| {
                     let hit = ui.add(Button::new(text).shortcut_text(ui.ctx().format_shortcut(keys))).clicked();
                     if hit {
@@ -517,6 +704,18 @@ impl App {
                 ui.separator();
                 if item(ui, "Export to Blender…", &EXPORT) {
                     self.open_export();
+                }
+                if ui.add_enabled(self.installing.is_none(), Button::new("Add Swirrel to Blender")).on_hover_text("Adds a Swirrel tab to Blender's sidebar, for sending objects here").clicked() {
+                    self.install_addon(&ctx);
+                }
+            });
+            ui.menu_button("Presets", |ui| {
+                ui.set_min_width(150.0);
+                for p in crate::presets::all() {
+                    if ui.button(p.name).on_hover_text(p.about).clicked() {
+                        self.leave(&ctx, Leaving::Preset(p.name));
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("Edit", |ui| {
@@ -540,15 +739,14 @@ impl App {
                     self.view.fit();
                 }
                 let label = if self.settings.show_graph { "Hide node graph" } else { "Show node graph" };
-                if ui.add(Button::new(label).shortcut_text("G")).clicked() {
+                if ui.add(Button::new(label).shortcut_text(ui.ctx().format_shortcut(&GRAPH))).clicked() {
                     self.settings.show_graph = !self.settings.show_graph;
                 }
             });
             let title = format!("{}{}", self.name(), if self.dirty() { " •" } else { "" });
             ui.painter().text(ui.max_rect().center(), Align2::CENTER_CENTER, title, theme::medium(12.5), theme::MUTED);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = Button::new(RichText::new("Export to Blender").color(Color32::BLACK)).fill(theme::ACCENT);
-                if ui.add(b).clicked() {
+                if ui.button("Export to Blender").clicked() {
                     self.open_export();
                 }
             });
@@ -556,20 +754,34 @@ impl App {
     }
 
     fn transport(&mut self, ui: &mut Ui) {
-        let frame = self.runner.as_ref().map_or(0, |r| r.frame);
         ui.horizontal_centered(|ui| {
-            let (r, hit) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
-            icon_back(ui, &hit, r);
-            if hit.on_hover_text("Restart (R)").clicked() {
-                self.restart = true;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let button = |ui: &mut Ui, icon: Icon, tip: &str| {
+                let (r, hit) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                icon.paint(ui.painter(), r.center(), icon_color(&hit));
+                hit.on_hover_text(tip).clicked()
+            };
+            if button(ui, Icon::First, "First frame (Shift+Left)") {
+                self.seek(1);
             }
-            let (r, hit) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
-            icon_play(ui, &hit, r, self.playing);
-            if hit.on_hover_text("Play or pause (Space)").clicked() {
+            if button(ui, Icon::Back, "Back one frame (Left)") {
+                self.step(false);
+            }
+            if button(ui, if self.playing { Icon::Pause } else { Icon::Play }, "Play or pause (Space)") {
                 self.playing = !self.playing;
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("{frame:>3}")).monospace());
+            if button(ui, Icon::Forward, "Forward one frame (Right)") {
+                self.step(true);
+            }
+            if button(ui, Icon::Last, "Last frame (Shift+Right)") {
+                self.seek(self.project.frames);
+            }
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut frame = self.playhead;
+            if ui.add(DragValue::new(&mut frame).range(1..=self.project.frames).speed(0.3)).on_hover_text("Current frame").changed() {
+                self.seek(frame);
+            }
             ui.label(RichText::new("/").color(theme::MUTED));
             ui.add(DragValue::new(&mut self.project.frames).range(1..=100_000).speed(1.0)).on_hover_text("Length in frames");
             ui.add_space(4.0);
@@ -585,7 +797,9 @@ impl App {
                         text += &format!("   {:.0}k particles", r.stats.count as f32 / 1000.0);
                         full = r.stats.count >= l.capacity;
                     }
-                    if self.playing {
+                    if self.shown != self.playhead {
+                        text += &format!("   Simulating frame {}", self.shown);
+                    } else if self.playing {
                         text += &format!("   {:.0} fps", self.speed);
                     }
                     ui.label(RichText::new(text).small().color(theme::MUTED)).on_hover_text(&self.gpu.name);
@@ -596,11 +810,6 @@ impl App {
                 }
             });
         });
-        // Progress along the bottom edge, quiet but always there.
-        let r = ui.max_rect().expand2(vec2(10.0, 0.0));
-        let done = (frame as f32 / self.project.frames as f32).min(1.0);
-        let y = ui.clip_rect().top() + 1.0;
-        ui.painter().line_segment([pos2(r.left(), y), pos2(r.left() + r.width() * done, y)], Stroke::new(2.0, theme::ACCENT.gamma_multiply(0.8)));
     }
 
     fn viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -611,18 +820,27 @@ impl App {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(self.texture, rect, uv, Color32::WHITE);
         }
-        let time = self.runner.as_ref().map_or(0, |r| r.frame.saturating_sub(1)) as f32 / self.project.fps;
-        viewport::show(
-            ui, rect, &mut self.project.camera, &mut self.project.graph, self.view.focus(),
-            self.scene.as_ref().map(|s| &s.domain), time,
-        );
+        self.viewport = rect;
+        let at = self.now();
+        let stage = viewport::Stage {
+            focus: self.view.focus().filter(|id| self.project.graph.nodes.contains_key(id)),
+            domain: self.scene.as_ref().map(|s| &s.domain),
+            at,
+            meshes: &mut self.meshes,
+            transform: &mut self.transform,
+        };
+        let moved = viewport::show(ui, rect, &mut self.project.camera, &mut self.project.graph, stage);
+        // Moving something keyed while it plays would leave a key on every frame.
+        if moved && self.view.focus().is_some_and(|id| self.project.graph.nodes.get(&id).is_some_and(|n| !n.keys.is_empty())) {
+            self.seek(self.playhead);
+        }
         viewport::compass(&ui.painter_at(rect), rect, &self.project.camera);
         if let Some(p) = &self.problem {
             note(ui, rect.center(), Align2::CENTER_CENTER, p, theme::TEXT);
         }
         if let Some((text, since)) = &self.toast {
             if since.elapsed().as_secs_f32() < 5.0 {
-                note(ui, rect.center_top() + vec2(0.0, 22.0), Align2::CENTER_CENTER, text, theme::TEXT);
+                note(ui, rect.center_top() + vec2(0.0, 10.0), Align2::CENTER_TOP, text, theme::TEXT);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             } else {
                 self.toast = None;
@@ -643,6 +861,24 @@ impl App {
             Ok(bake) => Export::Running { bake: Box::new(bake), open_after, started: Instant::now() },
             Err(e) => Export::Setup { name: name.into(), error: Some(format!("{e:#}")) },
         };
+    }
+
+    /// Puts the Swirrel panel into Blender, on another thread since Blender takes a while to start.
+    fn install_addon(&mut self, ctx: &egui::Context) {
+        let found = self.blender().or_else(|| {
+            let p = rfd::FileDialog::new().set_title("Find Blender").pick_file()?;
+            self.settings.blender = Some(blender::resolve(&p));
+            self.settings.blender.clone()
+        });
+        let Some(program) = found else { return };
+        let (send, done) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(blender::install(&program));
+            ctx.request_repaint();
+        });
+        self.installing = Some(done);
+        self.say("Adding Swirrel to Blender…");
     }
 
     fn blender(&self) -> Option<PathBuf> {
@@ -671,6 +907,9 @@ impl App {
                     bake.done, bake.total, bake.bytes as f64 / 1e6, started.elapsed().as_secs_f32()
                 );
                 let (manifest, open) = (bake.manifest(), *open_after && error.is_none());
+                if error.is_none() {
+                    error = blender::announce(&manifest, inbox::folder().parent().unwrap()).err().map(|e| format!("{e:#}"));
+                }
                 if open {
                     error = self.send_to_blender(&manifest);
                 }
@@ -826,19 +1065,36 @@ impl eframe::App for App {
         if self.leaving.is_none() && matches!(self.export, Export::Closed) {
             self.shortcuts(&ctx);
             self.dropped_files(&ctx);
+            if let Some(result) = self.installing.as_ref().and_then(|i| i.try_recv().ok()) {
+                self.installing = None;
+                self.say(match result {
+                    Ok(()) => "Swirrel is now in Blender: press N in the 3D view and open the Swirrel tab. Restart Blender if it is open".into(),
+                    Err(e) => format!("Swirrel could not be added to Blender: {e:#}"),
+                });
+            }
+            while let Ok(f) = self.inbox.try_recv() {
+                self.settings.inbox = SystemTime::now();
+                self.receive(&f);
+            }
         }
         self.simulate(&ctx);
 
         let bar = |m| Frame::new().fill(theme::PANEL).inner_margin(m);
         Panel::top("top").exact_size(36.0).frame(bar(Margin::symmetric(10, 0))).show(ui, |ui| self.top_bar(ui));
         if let Some(id) = self.view.focus().filter(|id| self.project.graph.nodes.contains_key(id)) {
-            let time = self.runner.as_ref().map_or(0, |r| r.frame) as f32 / self.project.fps;
-            let mut reload = None;
+            let at = self.now();
+            let mut asked = inspector::Asked::default();
             Panel::right("inspector").default_size(270.0).size_range(240.0..=420.0).frame(bar(Margin::symmetric(10, 6))).show(ui, |ui| {
-                inspector::show(ui, &mut self.project.graph, id, &self.issues, time, &mut reload);
+                asked = inspector::show(ui, &mut self.project.graph, id, &self.issues, at);
             });
-            if let Some(path) = reload {
-                self.meshes.forget(&path);
+            if let Some(path) = asked.reload {
+                self.reload(&path);
+            }
+            if asked.fit && !self.project.graph.fit_domain(id, self.project.frames, self.project.fps, &mut self.meshes) {
+                self.say("Connect a shape first");
+            }
+            if asked.hold {
+                self.seek(self.playhead);
             }
         }
         if self.settings.show_graph {
@@ -847,6 +1103,13 @@ impl eframe::App for App {
                 self.view.show(ui, &mut self.project.graph, &self.issues);
             });
         }
+        Panel::bottom("timeline").exact_size(46.0).frame(Frame::new()).show(ui, |ui| {
+            let cached = self.cache.runs();
+            let show = timeline::Show { frame: self.playhead, last: self.project.frames, cached: &cached, selected: &self.view.selected };
+            if let Some(f) = self.timeline.show(ui, &mut self.project.graph, show) {
+                self.seek(f);
+            }
+        });
         Panel::bottom("transport").exact_size(34.0).frame(bar(Margin::symmetric(10, 0))).show(ui, |ui| self.transport(ui));
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, frame));
 
@@ -881,21 +1144,46 @@ fn icon_color(hit: &egui::Response) -> Color32 {
     if hit.hovered() { theme::TEXT } else { theme::MUTED }
 }
 
-fn icon_play(ui: &Ui, hit: &egui::Response, r: Rect, playing: bool) {
-    let (c, color) = (r.center(), icon_color(hit));
-    if playing {
-        for x in [-4.0, 4.0] {
-            ui.painter().rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(4.0, 13.0)), 1.0, color);
-        }
-    } else {
-        let p = vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)];
-        ui.painter().add(egui::Shape::convex_polygon(p, color, Stroke::NONE));
-    }
+#[derive(Clone, Copy)]
+enum Icon {
+    First,
+    Back,
+    Play,
+    Pause,
+    Forward,
+    Last,
 }
 
-fn icon_back(ui: &Ui, hit: &egui::Response, r: Rect) {
-    let (c, color) = (r.center(), icon_color(hit));
-    ui.painter().rect_filled(Rect::from_center_size(c + vec2(-6.0, 0.0), vec2(2.5, 12.0)), 1.0, color);
-    let p = vec![c + vec2(6.0, -6.0), c + vec2(6.0, 6.0), c + vec2(-4.0, 0.0)];
-    ui.painter().add(egui::Shape::convex_polygon(p, color, Stroke::NONE));
+impl Icon {
+    fn paint(self, p: &egui::Painter, c: egui::Pos2, color: Color32) {
+        let bar = |x: f32, w: f32| p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(w, 11.0)), 1.0, color);
+        // Points right when `d` is positive.
+        let arrow = |x: f32, d: f32, h: f32| {
+            let points = vec![c + vec2(x - d, -h), c + vec2(x + d, 0.0), c + vec2(x - d, h)];
+            p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        };
+        match self {
+            Self::First => {
+                bar(-6.0, 2.0);
+                arrow(1.5, -4.5, 5.5);
+            }
+            Self::Back => {
+                bar(4.5, 2.0);
+                arrow(-1.5, -3.5, 4.5);
+            }
+            Self::Play => arrow(1.0, 6.0, 7.0),
+            Self::Pause => {
+                bar(-3.5, 3.5);
+                bar(3.5, 3.5);
+            }
+            Self::Forward => {
+                bar(-4.5, 2.0);
+                arrow(1.5, 3.5, 4.5);
+            }
+            Self::Last => {
+                bar(6.0, 2.0);
+                arrow(-1.5, 4.5, 5.5);
+            }
+        }
+    }
 }

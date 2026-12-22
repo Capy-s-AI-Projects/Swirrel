@@ -25,6 +25,45 @@ pub fn resolve(path: &Path) -> PathBuf {
     if inner.is_file() { inner } else { path.into() }
 }
 
+/// Adds the Swirrel panel to Blender and switches it on, for good.
+const INSTALL: &str = "
+import bpy, sys
+path = sys.argv[sys.argv.index('--') + 1]
+bpy.ops.preferences.addon_install(filepath=path, overwrite=True)
+bpy.ops.preferences.addon_enable(module='swirrel_blender')
+if 'swirrel_blender' not in bpy.context.preferences.addons:
+    raise SystemExit('the add-on did not switch on')
+bpy.ops.wm.save_userpref()
+";
+
+pub fn install(blender: &Path) -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("swirrel-addon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let (addon, script) = (dir.join("swirrel_blender.py"), dir.join("install.py"));
+    std::fs::write(&addon, SCRIPT)?;
+    std::fs::write(&script, INSTALL)?;
+    let run = Command::new(blender)
+        .args(["--background", "--python-exit-code", "1", "--python"])
+        .arg(&script)
+        .arg("--")
+        .arg(&addon)
+        .output()
+        .with_context(|| format!("could not start {}", blender.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = run?;
+    if !run.status.success() {
+        let text = String::from_utf8_lossy(&run.stderr);
+        bail!("Blender refused it: {}", text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given"));
+    }
+    Ok(())
+}
+
+/// Tells the add-on where the newest export is.
+pub fn announce(manifest: &Path, home: &Path) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    Ok(std::fs::write(home.join("latest.txt"), manifest.display().to_string())?)
+}
+
 pub fn open(blender: &Path, manifest: &Path) -> Result<()> {
     let script = manifest.with_file_name("open_in_blender.py");
     if !script.is_file() || !manifest.is_file() {

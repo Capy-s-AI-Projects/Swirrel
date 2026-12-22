@@ -74,6 +74,10 @@ pub struct Shape {
     /// Euler XYZ in degrees, as Blender shows it.
     pub rot: Vec3,
     pub vel: Vec3,
+    /// Turning speed about `pos`, radians per second.
+    pub spin: Vec3,
+    /// Scales the velocities an animated mesh carries. 0 for anything rigid.
+    pub flex: f32,
     pub mesh: Option<Arc<crate::mesh::MeshField>>,
 }
 
@@ -179,6 +183,12 @@ impl Default for Look {
     }
 }
 
+/// Rotation from the angles Blender shows. Its XYZ order turns about X first.
+pub fn turned(degrees: Vec3) -> Mat3 {
+    let r = degrees * std::f32::consts::PI / 180.0;
+    Mat3::from_euler(EulerRot::ZYX, r.z, r.y, r.x)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GpuShape {
@@ -186,10 +196,10 @@ struct GpuShape {
     kind: u32,
     size: Vec3,
     mesh: u32,
-    /// Rows of the world-to-local rotation.
+    /// Rows of the world-to-local rotation, with the spin in the last column.
     rows: [[f32; 4]; 3],
     vel: Vec3,
-    pad: f32,
+    flex: f32,
 }
 
 #[repr(C)]
@@ -257,18 +267,16 @@ impl SimUniform {
     pub fn new(scene: &Scene, dt: f32, time: f32) -> Self {
         let slots = mesh_slots(scene);
         let shape = |s: &Shape| {
-            let r = s.rot * std::f32::consts::PI / 180.0;
-            // Blender's XYZ order rotates about X first.
-            let m = Mat3::from_euler(EulerRot::ZYX, r.z, r.y, r.x);
-            let row = |a: Vec3| [a.x, a.y, a.z, 0.0];
+            let m = turned(s.rot);
+            let row = |a: Vec3, spin: f32| [a.x, a.y, a.z, spin];
             GpuShape {
                 pos: s.pos,
                 kind: s.kind as u32,
                 size: s.size.max(Vec3::splat(1e-4)),
                 mesh: s.mesh.as_ref().and_then(|m| slots.iter().position(|o| Arc::ptr_eq(o, m))).unwrap_or(0) as u32,
-                rows: [row(m.x_axis), row(m.y_axis), row(m.z_axis)],
+                rows: [row(m.x_axis, s.spin.x), row(m.y_axis, s.spin.y), row(m.z_axis, s.spin.z)],
                 vel: s.vel,
-                pad: 0.0,
+                flex: s.flex,
             }
         };
         let mut u = Self::zeroed();
@@ -289,7 +297,7 @@ impl SimUniform {
         for e in scene.emitters.iter().filter(|e| e.on).take(MAX_ITEMS) {
             u.emitters[u.emitter_count as usize] = GpuEmitter {
                 shape: shape(&e.shape),
-                vel: e.vel + e.shape.vel,
+                vel: e.vel,
                 density: e.density,
                 temperature: e.temperature,
                 fuel: e.fuel,

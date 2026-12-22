@@ -3,11 +3,12 @@
 //! `NodeType::spec` is the single description of every node. The editor, the inspector, saved files
 //! and evaluation all read from it.
 
-use crate::mesh::MeshField;
+use crate::keys::{self, Key, Moment};
+use crate::mesh::{Clip, MeshField, PAD};
 use crate::scene::*;
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +28,7 @@ pub enum NodeType {
     Cylinder,
     Torus,
     Mesh,
+    BlenderObject,
     Emitter,
     LiquidSource,
     Wind,
@@ -73,6 +75,17 @@ pub struct Param {
     pub tip: &'static str,
 }
 
+impl Param {
+    /// The numbers this setting is made of. Empty if it has none.
+    pub fn channels(&self) -> Vec<String> {
+        match self.kind {
+            Kind::Float { .. } | Kind::Int { .. } => vec![self.key.into()],
+            Kind::Vec3 { .. } | Kind::Color => ["x", "y", "z"].map(|a| format!("{}.{a}", self.key)).into(),
+            _ => vec![],
+        }
+    }
+}
+
 pub struct Input {
     pub key: &'static str,
     pub label: &'static str,
@@ -112,10 +125,10 @@ fn input(key: &'static str, label: &'static str, socket: Socket, many: bool) -> 
 }
 
 impl NodeType {
-    pub const ALL: [NodeType; 21] = {
+    pub const ALL: [NodeType; 22] = {
         use NodeType::*;
         [
-            Sphere, Box, Cylinder, Torus, Mesh, Emitter, LiquidSource, Wind, Turbulence, Vortex, Attractor, Gas,
+            Sphere, Box, Cylinder, Torus, Mesh, BlenderObject, Emitter, LiquidSource, Wind, Turbulence, Vortex, Attractor, Gas,
             Liquid, GasLook, LiquidLook, Output, Number, Time, Wave, Noise, Math,
         ]
     };
@@ -126,11 +139,21 @@ impl NodeType {
         &SPECS[&self]
     }
 
+    /// Whether a setting can change during a run. The grid cannot, and neither can start times.
+    pub fn animates(self, p: &Param) -> bool {
+        let fixed: &[&str] = match self {
+            Self::Gas | Self::Liquid => &["base", "size", "resolution", "max_particles", "quality", "smoothing"],
+            Self::Emitter | Self::LiquidSource => &["start", "length"],
+            _ => &[],
+        };
+        !p.channels().is_empty() && !fixed.contains(&p.key)
+    }
+
     fn describe(self) -> Spec {
         use Socket as S;
         const BIG: f32 = 1000.0;
         let pos = || vec3("pos", "Position", [0.0, 0.0, 0.3], -BIG, BIG, "m", "Centre of the shape");
-        let rot = || vec3("rot", "Rotation", [0.0; 3], -360.0, 360.0, "°", "Rotation around X, Y and Z");
+        let rot = || vec3("rot", "Rotation", [0.0; 3], -3600.0, 3600.0, "°", "Rotation around X, Y and Z");
         let shape = |title, tip, params| Spec { title, group: "Shape", tip, inputs: vec![], output: Some(S::Shape), params };
         let force = |title, tip, params| Spec { title, group: "Force", tip, inputs: vec![], output: Some(S::Force), params };
         let value = |title, tip, inputs, params| Spec { title, group: "Value", tip, inputs, output: Some(S::Number), params };
@@ -186,6 +209,15 @@ impl NodeType {
                 pos(),
                 float("scale", "Size", 0.6, 0.001, BIG, "m", "Length of the longest side"),
                 rot(),
+            ]),
+            Self::BlenderObject => shape("Blender Object", "An object sent from Blender, moving as it does there", vec![
+                Param {
+                    key: "file", label: "File", kind: Kind::File(&["swirmesh"]), default: Value::Text(String::new()),
+                    tip: "Made by Send to Swirrel in Blender. Sending the object again updates it here",
+                },
+                vec3("pos", "Offset", [0.0; 3], -BIG, BIG, "m", "Moves it from where it was in Blender"),
+                float("scale", "Scale", 1.0, 0.001, BIG, "×", "1 keeps the size it had in Blender"),
+                vec3("rot", "Rotation", [0.0; 3], -3600.0, 3600.0, "°", "About Blender's origin"),
             ]),
             Self::Emitter => Spec {
                 title: "Emitter", group: "Source", tip: "Pours smoke, heat and fuel out of a shape",
@@ -350,6 +382,9 @@ pub struct Node {
     /// Number sockets shown on the node, such as `rate` or `pos.x`.
     #[serde(default)]
     pub exposed: Vec<String>,
+    /// Keyframes by channel, such as `rate` or `pos.x`. Never holds an empty list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Vec<Key>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -373,11 +408,30 @@ pub struct Issue {
 
 /// Loaded meshes, so a file is only read when its path changes. Failures are kept too.
 #[derive(Default)]
-pub struct MeshCache(HashMap<String, Result<Arc<MeshField>, String>>);
+pub struct MeshCache {
+    still: HashMap<String, Result<Arc<MeshField>, String>>,
+    clips: HashMap<String, Result<Arc<Clip>, String>>,
+    /// Fields of clips at recent moments, newest last.
+    poses: VecDeque<(String, i32, Arc<MeshField>)>,
+    /// Stand-ins by path, for asking what a graph does without loading or posing anything.
+    dry: Option<HashMap<String, Arc<MeshField>>>,
+}
 
 impl MeshCache {
+    fn dry() -> Self {
+        Self { dry: Some(HashMap::new()), ..Default::default() }
+    }
+
+    fn stand_in(&mut self, path: &str) -> Option<Arc<MeshField>> {
+        let blank = || Arc::new(MeshField { field: vec![], centre: Vec3::ONE, size: Vec3::ONE });
+        self.dry.as_mut().map(|d| d.entry(path.into()).or_insert_with(blank).clone())
+    }
+
     fn get(&mut self, path: &str) -> Result<Arc<MeshField>, String> {
-        self.0
+        if let Some(m) = self.stand_in(path) {
+            return Ok(m);
+        }
+        self.still
             .entry(path.into())
             .or_insert_with(|| MeshField::load(path.as_ref()).map(Arc::new).map_err(|e| format!("{e:#}")))
             .clone()
@@ -385,14 +439,92 @@ impl MeshCache {
 
     /// Forget a file so it is read again.
     pub fn forget(&mut self, path: &str) {
-        self.0.remove(path);
+        self.still.remove(path);
+        self.clips.remove(path);
+        self.poses.retain(|p| p.0 != path);
+    }
+
+    pub fn clip(&mut self, path: &str) -> Result<Arc<Clip>, String> {
+        self.clips
+            .entry(path.into())
+            .or_insert_with(|| Clip::load(path.as_ref()).map(Arc::new).map_err(|e| format!("{e:#}")))
+            .clone()
+    }
+
+    /// A clip's field at one time, or nothing while the object is empty.
+    pub fn pose(&mut self, path: &str, time: f32) -> Result<Option<Arc<MeshField>>, String> {
+        if let Some(m) = self.stand_in(path) {
+            return Ok(Some(m));
+        }
+        let clip = self.clip(path)?;
+        // Past its end a clip stands still, so every later time is the same pose.
+        let at = ((time * clip.fps * 64.0).round() as i32).min(clip.frames() as i32 * 64);
+        if let Some(p) = self.poses.iter().find(|p| p.0 == path && p.1 == at) {
+            return Ok(Some(p.2.clone()));
+        }
+        let (tris, vels) = clip.pose(at as f32 / 64.0 / clip.fps);
+        let Ok(field) = MeshField::from_triangles(&tris, &vels) else { return Ok(None) };
+        let field = Arc::new(field);
+        self.poses.push_back((path.into(), at, field.clone()));
+        if self.poses.len() > 48 {
+            self.poses.pop_front();
+        }
+        Ok(Some(field))
     }
 }
 
 impl Graph {
+    /// The part that decides what the simulation does. Looks and node positions do not.
+    pub fn physics(&self) -> Graph {
+        let looks = |id: &NodeId| self.nodes.get(id).is_none_or(|n| matches!(n.kind, NodeType::GasLook | NodeType::LiquidLook | NodeType::Output));
+        let nodes = self.nodes.iter().filter(|(id, _)| !looks(id)).map(|(id, n)| (*id, Node { pos: [0.0; 2], ..n.clone() })).collect();
+        Graph { nodes, links: self.links.iter().filter(|l| !looks(&l.from) && !looks(&l.to)).cloned().collect() }
+    }
+
+    /// The first frame, up to `last`, on which two graphs would run the simulation differently.
+    pub fn first_change(&self, other: &Graph, fps: f32, last: u32) -> Option<u32> {
+        if self.physics() == other.physics() {
+            return None;
+        }
+        let mut meshes = MeshCache::dry();
+        let mut at = |g: &Graph, f| g.evaluate(Moment::frame(f, fps).time, fps, &mut meshes).ok().map(|s| Scene { look: Look::default(), ..s.0 });
+        (1..=last.max(1)).find(|&f| {
+            let (a, b) = (at(self, f), at(other, f));
+            a.is_none() || a != b
+        })
+    }
+
+    /// Sizes a solver's box to hold every shape connected to it, for as long as they move, with room for
+    /// the fluid to spread. Returns false if there is nothing to go by.
+    pub fn fit_domain(&mut self, id: NodeId, last: u32, fps: f32, meshes: &mut MeshCache) -> bool {
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for i in 0..24 {
+            let frame = 1 + (last - 1) * i / 23;
+            let Ok((s, _)) = self.evaluate(Moment::frame(frame, fps).time, fps, meshes) else { return false };
+            for s in s.emitters.iter().map(|e| &e.shape).chain(&s.colliders) {
+                let m = turned(s.rot);
+                let half = (m.x_axis.abs() * s.size.x + m.y_axis.abs() * s.size.y + m.z_axis.abs() * s.size.z) * 0.5;
+                (lo, hi) = (lo.min(s.pos - half), hi.max(s.pos + half));
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return false;
+        }
+        let gas = self.nodes[&id].kind == NodeType::Gas;
+        let big = (hi - lo).max_element();
+        let side = big * if gas { 0.3 } else { 0.35 };
+        // Blender's ground is at zero, so rest the box there unless something reaches lower.
+        let floor = lo.z.min(0.0);
+        let top = hi.z + big * if gas { 0.7 } else { 0.2 };
+        let round = |v: f32| (v * 100.0).ceil() / 100.0;
+        self.set(id, "base", Value::Vec3([round((lo.x + hi.x) * 0.5), round((lo.y + hi.y) * 0.5), -round(-floor)]));
+        self.set(id, "size", Value::Vec3([round(hi.x - lo.x + side * 2.0), round(hi.y - lo.y + side * 2.0), round(top - floor)]));
+        true
+    }
+
     pub fn add(&mut self, kind: NodeType, pos: [f32; 2]) -> NodeId {
         let id = self.nodes.keys().next_back().map_or(1, |k| k + 1);
-        self.nodes.insert(id, Node { kind, pos, values: BTreeMap::new(), exposed: vec![] });
+        self.nodes.insert(id, Node { kind, pos, values: BTreeMap::new(), exposed: vec![], keys: BTreeMap::new() });
         id
     }
 
@@ -400,6 +532,70 @@ impl Graph {
         if let Some(n) = self.nodes.get_mut(&id) {
             n.values.insert(key.into(), value);
         }
+    }
+
+    /// Changes one number. If it is keyed, the change lands on a key at `frame`.
+    pub fn put(&mut self, id: NodeId, channel: &str, v: f32, frame: i32) {
+        let (key, axis) = channel.split_once('.').unwrap_or((channel, ""));
+        let mut value = self.value(id, key);
+        match &mut value {
+            Value::Float(f) => *f = v,
+            Value::Vec3(p) => p[match axis { "y" => 1, "z" => 2, _ => 0 }] = v,
+            _ => return,
+        }
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        if let Some(k) = n.keys.get_mut(channel) {
+            keys::insert(k, frame, v);
+        } else {
+            n.values.insert(key.into(), value);
+        }
+    }
+
+    /// Keys these channels at their current values.
+    pub fn insert_key(&mut self, id: NodeId, channels: &[String], at: Moment) {
+        for c in channels {
+            let v = self.number(id, c, at);
+            if self.link_into(id, c).is_none() && let Some(n) = self.nodes.get_mut(&id) {
+                keys::insert(n.keys.entry(c.clone()).or_default(), at.number().round() as i32, v);
+            }
+        }
+    }
+
+    /// Removes the key on one frame, or all of them. The value stays as it looks now.
+    pub fn remove_key(&mut self, id: NodeId, channels: &[String], at: Moment, all: bool) {
+        for c in channels {
+            let v = self.number(id, c, at);
+            let Some(n) = self.nodes.get_mut(&id) else { return };
+            let Some(k) = n.keys.get_mut(c) else { continue };
+            k.retain(|k| !all && k.frame != at.number().round() as i32);
+            if k.is_empty() {
+                n.keys.remove(c);
+                self.put(id, c, v, 0);
+            }
+        }
+    }
+
+    /// Whether any of these channels is keyed at all, and whether one has a key on this frame.
+    pub fn keyed(&self, id: NodeId, channels: &[String], at: Moment) -> (bool, bool) {
+        let frame = at.number().round() as i32;
+        let lists = || channels.iter().filter_map(|c| self.nodes[&id].keys.get(c));
+        (lists().next().is_some(), lists().any(|k| k.iter().any(|k| k.frame == frame)))
+    }
+
+    /// A setting as it stands at a moment, keyframes included.
+    pub fn value_at(&self, id: NodeId, param: &Param, at: Moment) -> Value {
+        let mut value = self.value(id, param.key);
+        let channel = |c: &str| self.nodes[&id].keys.get(c).map(|k| keys::sample(k, at.number()));
+        match &mut value {
+            Value::Float(v) => *v = channel(param.key).unwrap_or(*v),
+            Value::Vec3(p) => {
+                for (v, c) in p.iter_mut().zip(param.channels()) {
+                    *v = channel(&c).unwrap_or(*v);
+                }
+            }
+            _ => {}
+        }
+        value
     }
 
     pub fn remove(&mut self, id: NodeId) {
@@ -495,6 +691,11 @@ impl Graph {
                 }
                 ok
             });
+            let fits = |c: &String| spec.params.iter().any(|p| n.kind.animates(p) && p.channels().contains(c));
+            n.keys.retain(|c, k| {
+                keys::tidy(k);
+                !k.is_empty() && fits(c)
+            });
             if !n.pos.iter().all(|p| p.is_finite()) {
                 n.pos = [0.0; 2];
             }
@@ -513,9 +714,12 @@ impl Graph {
     }
 
     /// Current value of a number socket or parameter, following links.
-    pub fn number(&self, id: NodeId, key: &str, time: f32) -> f32 {
+    pub fn number(&self, id: NodeId, key: &str, at: Moment) -> f32 {
         if let Some(from) = self.link_into(id, key) {
-            return self.output_number(from, time);
+            return self.output_number(from, at);
+        }
+        if let Some(k) = self.nodes[&id].keys.get(key) {
+            return keys::sample(k, at.number());
         }
         let (name, axis) = key.split_once('.').unwrap_or((key, ""));
         let v = match self.value(id, name) {
@@ -527,9 +731,10 @@ impl Graph {
         if v.is_finite() { v } else { 0.0 }
     }
 
-    pub fn output_number(&self, id: NodeId, time: f32) -> f32 {
+    pub fn output_number(&self, id: NodeId, at: Moment) -> f32 {
         let Some(node) = self.nodes.get(&id) else { return 0.0 };
-        let f = |k| self.number(id, k, time);
+        let f = |k| self.number(id, k, at);
+        let time = at.time;
         let v = match node.kind {
             NodeType::Number => f("value"),
             NodeType::Time => f("offset") + f("speed") * time,
@@ -583,7 +788,7 @@ impl Eval<'_> {
     }
 
     fn f_at(&self, id: NodeId, key: &str, time: f32) -> f32 {
-        let v = self.g.number(id, key, time);
+        let v = self.g.number(id, key, Moment { time, fps: 1.0 / self.dt });
         let name = key.split_once('.').map_or(key, |k| k.0);
         match self.g.nodes[&id].kind.spec().params.iter().find(|p| p.key == name).map(|p| p.kind) {
             Some(Kind::Float { min, max, .. } | Kind::Vec3 { min, max, .. }) => v.clamp(min, max),
@@ -603,7 +808,7 @@ impl Eval<'_> {
 
     /// A speed added up since the start, so changing it over time never makes a pattern jump.
     fn travelled(&self, id: NodeId, key: &str) -> f32 {
-        if self.g.link_into(id, key).is_none() {
+        if self.g.link_into(id, key).is_none() && !self.g.nodes[&id].keys.contains_key(key) {
             return self.f(id, key) * self.time;
         }
         let frames = (self.time / self.dt).round() as u32;
@@ -639,7 +844,7 @@ impl Eval<'_> {
                 }
                 match self.meshes.get(&path) {
                     Ok(m) => {
-                        let size = m.aspect * self.f(id, "scale") * 1.1;
+                        let size = m.size / m.size.max_element() * self.f(id, "scale") * PAD;
                         mesh = Some(m);
                         (ShapeKind::Mesh, size)
                     }
@@ -649,11 +854,44 @@ impl Eval<'_> {
                     }
                 }
             }
+            NodeType::BlenderObject => return self.object(id),
             _ => return None,
         };
-        let pos = self.v(id, "pos");
-        let vel = if self.time >= self.dt * 0.5 { (pos - self.v_at(id, "pos", self.time - self.dt)) / self.dt } else { Vec3::ZERO };
-        Some(Shape { kind, pos, size, rot: self.v(id, "rot"), vel, mesh })
+        let (pos, rot) = (self.v(id, "pos"), self.v(id, "rot"));
+        let (mut vel, mut spin) = (Vec3::ZERO, Vec3::ZERO);
+        if self.time >= self.dt * 0.5 {
+            let before = self.time - self.dt;
+            vel = (pos - self.v_at(id, "pos", before)) / self.dt;
+            let turn = Quat::from_mat3(&(turned(rot) * turned(self.v_at(id, "rot", before)).transpose()));
+            spin = turn.to_scaled_axis() / self.dt;
+        }
+        Some(Shape { kind, pos, size, rot, vel, spin, flex: 0.0, mesh })
+    }
+
+    fn object(&mut self, id: NodeId) -> Option<Shape> {
+        let Value::Text(path) = self.g.value(id, "file") else { return None };
+        if path.is_empty() {
+            self.warn(id, "Send an object from Blender, or choose its file");
+            return None;
+        }
+        let mesh = match self.meshes.pose(&path, self.time) {
+            Ok(m) => m?,
+            Err(e) => {
+                self.warn(id, format!("Could not load the object: {e}"));
+                return None;
+            }
+        };
+        // Where a point fixed to the object's own space ends up.
+        let place = |t: f32| self.v_at(id, "pos", t) + turned(self.v_at(id, "rot", t)) * (mesh.centre * self.f_at(id, "scale", t));
+        let (pos, rot, scale) = (place(self.time), self.v(id, "rot"), self.f(id, "scale"));
+        let (mut vel, mut spin) = (Vec3::ZERO, Vec3::ZERO);
+        if self.time >= self.dt * 0.5 {
+            let before = self.time - self.dt;
+            vel = (pos - place(before)) / self.dt;
+            let turn = Quat::from_mat3(&(turned(rot) * turned(self.v_at(id, "rot", before)).transpose()));
+            spin = turn.to_scaled_axis() / self.dt;
+        }
+        Some(Shape { kind: ShapeKind::Mesh, pos, size: mesh.size * scale, rot, vel, spin, flex: scale, mesh: Some(mesh) })
     }
 
     fn source(&mut self, id: NodeId, liquid: bool) -> Option<Emitter> {
@@ -867,6 +1105,38 @@ mod tests {
         let moving = s.emitters.iter().find(|e| (e.shape.pos.x - 1.0).abs() < 1e-5).unwrap();
         assert!((moving.shape.vel.x - 2.0).abs() < 1e-3);
         assert_eq!(eval(&g, 0.0).0.emitters[0].shape.vel, Vec3::ZERO);
+    }
+
+    #[test]
+    fn keyframes_move_and_turn_shapes() {
+        let mut g = crate::presets::load("Campfire").unwrap().graph;
+        let em = *g.nodes.iter().find(|(_, n)| n.kind == NodeType::Emitter).unwrap().0;
+        let ball = g.link_into(em, "shape").unwrap();
+        let param = |k: &str| g.nodes[&ball].kind.spec().params.iter().find(|p| p.key == k).unwrap().channels();
+        let (pos, rot) = (&param("pos")[..], &param("rot")[..]);
+        let (a, b) = (Moment::frame(1, 30.0), Moment::frame(31, 30.0));
+        g.insert_key(ball, pos, a);
+        g.insert_key(ball, rot, a);
+        // Changing a keyed value keys it.
+        g.put(ball, "pos.x", 2.0, 31);
+        g.put(ball, "rot.z", 90.0, 31);
+        assert_eq!(g.keyed(ball, pos, b), (true, true));
+        // A key only changes the frames after the one before it, and none if it changes nothing.
+        let mut more = g.clone();
+        more.insert_key(ball, pos, b);
+        assert_eq!(g.first_change(&more, 30.0, 100), None);
+        more.put(ball, "pos.x", 1.0, 60);
+        assert_eq!(g.first_change(&more, 30.0, 100), Some(32));
+        assert_eq!(g.first_change(&more, 30.0, 20), None);
+        let mid = eval(&g, 0.5).0.emitters[0].shape.clone();
+        assert!((mid.pos.x - 1.0).abs() < 1e-4 && mid.vel.x > 2.0, "{mid:?}");
+        assert!(mid.spin.z > 1.5 && mid.spin.x.abs() < 1e-3, "{:?}", mid.spin);
+        assert_eq!(eval(&g, 5.0).0.emitters[0].shape.pos.x, 2.0);
+        // Clearing leaves the value where it was.
+        g.remove_key(ball, pos, b, true);
+        assert_eq!((g.keyed(ball, pos, b), g.number(ball, "pos.x", a)), ((false, false), 2.0));
+        let kept = g.clone();
+        assert!(g.repair().is_empty() && g == kept);
     }
 
     #[test]

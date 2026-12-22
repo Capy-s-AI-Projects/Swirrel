@@ -1,28 +1,121 @@
-"""Brings a Swirrel export into Blender, ready to render.
+"""Connects Blender and Swirrel.
 
-Three ways to use it:
-  * Swirrel's "Open in Blender" button runs it for you.
-  * blender --python open_in_blender.py -- swirrel.json
-  * Install it as an add-on, then use File > Import > Swirrel (.json).
+As an add-on it puts a Swirrel tab in the 3D view's sidebar (press N):
+  * Send to Swirrel passes the selected objects over, animation included.
+  * Bring in simulation adds Swirrel's latest export to the scene.
+File > Import > Swirrel (.json) opens any other export.
+
+Swirrel also runs it as a script to open an export in a fresh Blender:
+  blender --python open_in_blender.py -- swirrel.json
 """
 
 bl_info = {
-    "name": "Swirrel Importer",
+    "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 0, 0),
-    "location": "File > Import > Swirrel (.json)",
-    "description": "Import smoke, fire and liquid baked by Swirrel",
+    "location": "3D View > Sidebar > Swirrel",
+    "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
     "category": "Import-Export",
 }
 
 import json
 import math
 import os
+import struct
+import subprocess
 import sys
 
 import bpy
+import numpy as np
 from mathutils import Vector
+
+
+# Swirrel watches the second folder, and notes its latest export beside it.
+HOME = os.path.join(os.path.expanduser("~"), "Swirrel Exports")
+INBOX = os.path.join(HOME, "From Blender")
+LATEST = os.path.join(HOME, "latest.txt")
+
+SOLID = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+
+
+def solid_objects(objects):
+    """The objects with a surface, counting everything parented to them, such as a rig's body."""
+    found = {}
+    todo = list(objects)
+    while todo:
+        item = todo.pop()
+        if item.name not in found:
+            found[item.name] = item
+            todo.extend(item.children)
+    return [o for o in found.values() if o.type in SOLID and not o.hide_get()]
+
+
+def _surface(depsgraph, objects):
+    """Corners and triangles of the objects as they look right now, in world space."""
+    points, triangles, count = [], [], 0
+    for item in objects:
+        shown = item.evaluated_get(depsgraph)
+        mesh = shown.to_mesh()
+        if mesh is None:
+            continue
+        mesh.calc_loop_triangles()
+        co = np.empty(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get("co", co)
+        tri = np.empty(len(mesh.loop_triangles) * 3, np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tri)
+        world = np.array(shown.matrix_world, np.float32)
+        points.append(co.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3])
+        triangles.append(tri + count)
+        count += len(mesh.vertices)
+        shown.to_mesh_clear()
+    if not points:
+        return np.empty((0, 3), np.float32), np.empty(0, np.int32)
+    return np.concatenate(points), np.concatenate(triangles)
+
+
+def export_objects(context, objects, path):
+    """Writes the objects as one moving surface over the scene's frame range. Returns the frames written."""
+    scene = context.scene
+    frames = range(scene.frame_start, scene.frame_end + 1)
+    now, half = scene.frame_current, scene.frame_subframe
+    waiting = path + ".saving"
+    first = before = None
+    moves = False
+    empty = True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    window = context.window_manager
+    window.progress_begin(0, len(frames))
+    try:
+        with open(waiting, "wb") as f:
+            f.write(b"SWIRMESH" + struct.pack("<IfI", 1, scene.render.fps / scene.render.fps_base, len(frames)))
+            for i, frame in enumerate(frames):
+                scene.frame_set(frame)
+                points, triangles = _surface(context.evaluated_depsgraph_get(), objects)
+                same = before is not None and np.array_equal(before, triangles)
+                f.write(struct.pack("<II", len(points), 0xFFFFFFFF if same else len(triangles) // 3))
+                if not same:
+                    f.write(triangles.astype("<u4").tobytes())
+                f.write(points.astype("<f4").tobytes())
+                if first is None:
+                    first, end = points, f.tell()
+                moves |= not (same or i == 0) or not np.array_equal(first, points)
+                empty &= len(triangles) == 0
+                before = triangles
+                window.progress_update(i)
+            if not moves:
+                f.truncate(end)
+                f.seek(16)
+                f.write(struct.pack("<I", 1))
+        if empty:
+            raise ValueError("The selected objects have no surface")
+        os.replace(waiting, path)
+    finally:
+        window.progress_end()
+        scene.frame_set(now, subframe=half)
+        if os.path.exists(waiting):
+            os.remove(waiting)
+    return len(frames) if moves else 1
 
 
 def _value(tree, value, label):
@@ -242,18 +335,84 @@ class SWIRREL_OT_import(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SWIRREL_OT_send(bpy.types.Operator):
+    """Send the selected objects to Swirrel as one shape, animation included. Sending again updates it there"""
+
+    bl_idname = "swirrel.send"
+    bl_label = "Send to Swirrel"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.selected_objects)
+
+    def execute(self, context):
+        objects = solid_objects(context.selected_objects)
+        if not objects:
+            self.report({"ERROR"}, "Select an object with a surface, or its rig")
+            return {"CANCELLED"}
+        lead = context.active_object if context.active_object in context.selected_objects else objects[0]
+        path = os.path.join(INBOX, bpy.path.clean_name(lead.name) + ".swirmesh")
+        try:
+            frames = export_objects(context, objects, path)
+        except (OSError, ValueError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Sent {lead.name} to Swirrel" + (f", {frames} frames" if frames > 1 else ""))
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-b", "io.github.capy-s-ai-projects.swirrel"], stderr=subprocess.DEVNULL)
+        return {"FINISHED"}
+
+
+class SWIRREL_OT_fetch(bpy.types.Operator):
+    """Add Swirrel's latest export to this scene"""
+
+    bl_idname = "swirrel.fetch"
+    bl_label = "Bring in simulation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            with open(LATEST, encoding="utf-8") as f:
+                manifest = f.read().strip()
+            import_bake(context, manifest)
+        except FileNotFoundError:
+            self.report({"ERROR"}, "Nothing to bring in yet. Export from Swirrel first")
+            return {"CANCELLED"}
+        except (OSError, ValueError, KeyError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class SWIRREL_PT_panel(bpy.types.Panel):
+    bl_label = "Swirrel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Swirrel"
+
+    def draw(self, context):
+        column = self.layout.column()
+        column.operator(SWIRREL_OT_send.bl_idname, icon="EXPORT")
+        column.operator(SWIRREL_OT_fetch.bl_idname, icon="IMPORT")
+
+
+CLASSES = (SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_PT_panel)
+
+
 def _menu(self, context):
     self.layout.operator(SWIRREL_OT_import.bl_idname, text="Swirrel (.json)")
 
 
 def register():
-    bpy.utils.register_class(SWIRREL_OT_import)
+    for item in CLASSES:
+        bpy.utils.register_class(item)
     bpy.types.TOPBAR_MT_file_import.append(_menu)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(_menu)
-    bpy.utils.unregister_class(SWIRREL_OT_import)
+    for item in reversed(CLASSES):
+        bpy.utils.unregister_class(item)
 
 
 def main(manifest):

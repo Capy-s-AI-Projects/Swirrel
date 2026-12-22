@@ -1,9 +1,10 @@
 //! The node editor.
 
+use super::timeline::diamond;
 use super::{input, theme};
 use crate::graph::{Graph, Issue, Kind, Node, NodeId, NodeType, Socket};
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Stroke,
+    self, Align2, Color32, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use std::collections::BTreeSet;
@@ -22,6 +23,10 @@ pub struct GraphView {
     lasso: Option<Pos2>,
     menu: Option<Menu>,
     fit: bool,
+    /// Selected nodes follow the pointer until a click, as after G in Blender.
+    grab: Option<Graph>,
+    /// The panel's area when last drawn.
+    pub area: Rect,
 }
 
 /// A link being dragged, from an output or towards one.
@@ -42,7 +47,7 @@ struct Menu {
 
 impl Default for GraphView {
     fn default() -> Self {
-        Self { pan: Vec2::ZERO, zoom: 1.0, selected: BTreeSet::new(), wire: None, lasso: None, menu: None, fit: true }
+        Self { pan: Vec2::ZERO, zoom: 1.0, selected: BTreeSet::new(), wire: None, lasso: None, menu: None, fit: true, grab: None, area: Rect::NOTHING }
     }
 }
 
@@ -96,13 +101,28 @@ impl GraphView {
         self.menu = Some(Menu { at, place: Pos2::ZERO, search: String::new(), wire: None, first: true });
     }
 
-    fn remove_selected(&mut self, g: &mut Graph) {
+    pub fn select_all(&mut self, g: &Graph) {
+        self.selected = g.nodes.keys().copied().collect();
+    }
+
+    pub fn grab(&mut self, g: &Graph) {
+        if !self.selected.is_empty() {
+            self.grab = Some(g.clone());
+        }
+    }
+
+    /// Whether a grab or a menu is waiting for keys.
+    pub fn busy(&self) -> bool {
+        self.grab.is_some() || self.menu.is_some()
+    }
+
+    pub fn remove_selected(&mut self, g: &mut Graph) {
         for id in std::mem::take(&mut self.selected) {
             g.remove(id);
         }
     }
 
-    fn duplicate(&mut self, g: &mut Graph) {
+    pub fn duplicate(&mut self, g: &mut Graph) {
         let mut twin = std::collections::BTreeMap::new();
         for id in std::mem::take(&mut self.selected) {
             let Some(mut n) = g.nodes.get(&id).cloned() else { continue };
@@ -123,6 +143,8 @@ impl GraphView {
     pub fn show(&mut self, ui: &mut Ui, g: &mut Graph, issues: &[Issue]) {
         self.selected.retain(|id| g.nodes.contains_key(id));
         let rect = ui.available_rect_before_wrap();
+        self.area = rect;
+        self.follow(ui, g);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::BACK);
         let back = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -153,7 +175,7 @@ impl GraphView {
             let r = node_rect(&node);
             let screen = Rect::from_min_max(to_screen(r.min), to_screen(r.max));
             let hit = ui.interact(screen.intersect(rect), Id::unique(("node", id)), Sense::click_and_drag());
-            if hit.clicked() || hit.drag_started_by(PointerButton::Primary) {
+            if self.grab.is_none() && (hit.clicked() || hit.drag_started_by(PointerButton::Primary)) {
                 let extend = ui.input(|i| i.modifiers.shift || i.modifiers.command);
                 if extend && hit.clicked() {
                     if !self.selected.remove(&id) {
@@ -232,17 +254,25 @@ impl GraphView {
             m.place = if rect.contains(m.at) { to_graph(m.at) } else { to_graph(rect.center()) };
         }
         self.add_menu(ui, g);
+    }
 
-        if !ui.ctx().egui_wants_keyboard_input() {
-            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
-                self.remove_selected(g);
+    fn follow(&mut self, ui: &Ui, g: &mut Graph) {
+        let Some(before) = &self.grab else { return };
+        let (d, keep, cancel) = ui.input(|i| {
+            let click = |b| i.pointer.button_pressed(b);
+            (i.pointer.delta(), click(PointerButton::Primary) || i.key_pressed(Key::Enter), click(PointerButton::Secondary) || i.key_pressed(Key::Escape))
+        });
+        if cancel {
+            *g = before.clone();
+        } else {
+            for s in &self.selected {
+                if let Some(n) = g.nodes.get_mut(s) {
+                    n.pos = [n.pos[0] + d.x / self.zoom, n.pos[1] + d.y / self.zoom];
+                }
             }
-            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
-                self.duplicate(g);
-            }
-            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
-                self.selected = g.nodes.keys().copied().collect();
-            }
+        }
+        if keep || cancel {
+            self.grab = None;
         }
     }
 
@@ -280,6 +310,9 @@ impl GraphView {
         };
         painter.rect_stroke(r, 6.0 * z, edge, StrokeKind::Inside);
         painter.text(r.min + vec2(12.0, HEADER * 0.5) * z, Align2::LEFT_CENTER, spec.title, theme::medium(12.5 * z), theme::TEXT);
+        if !n.keys.is_empty() {
+            diamond(painter, pos2(r.right() - (if issue { 34.0 } else { 18.0 }) * z, r.top() + HEADER * 0.5 * z), 4.5 * z, theme::PICKED, true);
+        }
         if issue {
             painter.circle_filled(pos2(r.right() - 18.0 * z, r.top() + HEADER * 0.5 * z), 3.5 * z, theme::WARN);
         }

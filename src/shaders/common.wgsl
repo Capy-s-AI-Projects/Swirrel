@@ -1,8 +1,10 @@
 struct Shape {
     pos: vec3<f32>, kind: u32,
     size: vec3<f32>, mesh: u32,
+    // World-to-local rotation, with the turning speed in w.
     r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>,
-    vel: vec3<f32>, pad: f32,
+    // `flex` scales the velocities stored with an animated mesh, and is 0 for anything rigid.
+    vel: vec3<f32>, flex: f32,
 }
 struct Emitter {
     shape: Shape,
@@ -31,7 +33,7 @@ struct Sim {
 @group(0) @binding(1) var noise_tex: texture_3d<f32>;
 @group(0) @binding(2) var wrap: sampler;
 @group(0) @binding(3) var clamped: sampler;
-// Mesh distance fields stacked along z, in units of the mesh's own box.
+// Meshes stacked along z: distance in units of the mesh's own box, then surface velocity.
 @group(0) @binding(4) var mesh_tex: texture_3d<f32>;
 
 const MESHES: f32 = 4.0;
@@ -78,14 +80,28 @@ fn shape_sdf(s: Shape, x: vec3<f32>) -> f32 {
     }
 }
 
+// How fast the shape's surface moves near a point.
+fn shape_velocity(s: Shape, x: vec3<f32>) -> vec3<f32> {
+    var v = s.vel + cross(vec3(s.r0.w, s.r1.w, s.r2.w), x - s.pos);
+    if (s.flex != 0.0) {
+        let u = clamp(shape_local(s, x) / s.size + 0.5, vec3(0.01), vec3(0.99));
+        let own = textureSampleLevel(mesh_tex, clamped, vec3(u.xy, (u.z + f32(s.mesh)) / MESHES), 0.0).yzw * s.flex;
+        v += s.r0.xyz * own.x + s.r1.xyz * own.y + s.r2.xyz * own.z;
+    }
+    return v;
+}
+
 struct Hit { d: f32, vel: vec3<f32> }
 
 fn colliders_at(x: vec3<f32>) -> Hit {
     var h = Hit(1e4, vec3(0.0));
+    var nearest = 0u;
     for (var i = 0u; i < S.collider_count; i++) {
         let d = shape_sdf(S.colliders[i], x);
-        if (d < h.d) { h = Hit(d, S.colliders[i].vel); }
+        if (d < h.d) { h.d = d; nearest = i; }
     }
+    // Only fluid within reach of a collider needs its speed.
+    if (h.d < 3.0 * S.h) { h.vel = shape_velocity(S.colliders[nearest], x); }
     return h;
 }
 

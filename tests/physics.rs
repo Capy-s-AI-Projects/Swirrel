@@ -198,3 +198,53 @@ fn mesh_shapes_emit() {
     let n = run.r.stats.count;
     assert!((3000..5400).contains(&n), "{n} particles");
 }
+
+/// A block that slides along x, as the Blender add-on would write it.
+fn sliding_block(dir: &std::path::Path, frames: u32) -> std::path::PathBuf {
+    let file = dir.join("block.swirmesh");
+    let mut b = b"SWIRMESH".to_vec();
+    let quads = [[4, 3, 2, 1], [5, 6, 7, 8], [1, 2, 6, 5], [2, 3, 7, 6], [3, 4, 8, 7], [4, 1, 5, 8u32]];
+    b.extend([1, 30f32.to_bits(), frames].into_iter().flat_map(u32::to_le_bytes));
+    for f in 0..frames {
+        b.extend([8, if f == 0 { 12 } else { u32::MAX }].into_iter().flat_map(u32::to_le_bytes));
+        if f == 0 {
+            b.extend(quads.into_iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).flat_map(|i| (i - 1).to_le_bytes()));
+        }
+        for [x, y, z] in [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1i32]] {
+            // 0.4 m wide, 1.5 m/s.
+            b.extend([x as f32 * 0.2 - 0.6 + f as f32 * 0.05, y as f32 * 0.2, z as f32 * 0.2 + 0.6].into_iter().flat_map(f32::to_le_bytes));
+        }
+    }
+    std::fs::write(&file, b).unwrap();
+    file
+}
+
+#[test]
+fn moving_objects_carry_the_fluid_along() {
+    let dir = std::env::temp_dir().join(format!("swirrel-clip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = sliding_block(&dir, 20);
+    let mut p = preset("Smoke Column", 48.0);
+    let source = *p.graph.nodes.iter().find(|(_, n)| n.kind == NodeType::Emitter).unwrap().0;
+    let solver = *p.graph.nodes.iter().find(|(_, n)| n.kind == NodeType::Gas).unwrap().0;
+    p.graph.links.retain(|l| l.input != "colliders");
+    let block = p.graph.add(NodeType::BlenderObject, [0.0; 2]);
+    p.graph.set(block, "file", Value::Text(file.display().to_string()));
+    assert!(p.graph.connect(block, source, "shape"));
+    // The still shape the preset came with is gone, so the box fits the block's whole path.
+    assert!(p.graph.fit_domain(solver, 20, 30.0, &mut MeshCache::default()));
+    let mut run = Run::new(p);
+    let smoke = run.to(18);
+    let s = run.p.graph.evaluate(17.0 / 30.0, 30.0, &mut run.meshes).unwrap().0;
+    assert!(s.domain.size.x > 1.35 && s.domain.size.x < 2.4, "{:?}", s.domain);
+    assert!((s.emitters[0].shape.pos.x - 0.25).abs() < 0.01);
+    let Simulation::Gas(g) = &run.r.sim else { unreachable!() };
+    let (d, o, h) = (g.dims.map(|n| n as usize), s.domain.origin(), s.domain.voxel());
+    let at = ((glam::Vec3::new(0.25, 0.0, 0.6) - o) / h).to_array().map(|v| v as usize);
+    let v = run.gpu.read_volume(g.velocity()).unwrap();
+    let speed = v[at[0] + (d[0] + 1) * (at[1] + (d[1] + 1) * at[2])][0].to_f32();
+    println!("air inside the block moves at {speed:.2} m/s");
+    assert!((speed - 1.5).abs() < 0.3, "{speed}");
+    assert!(smoke[at[0] + d[0] * (at[1] + d[1] * at[2])][0].to_f32() > 0.3);
+    std::fs::remove_dir_all(dir).unwrap();
+}

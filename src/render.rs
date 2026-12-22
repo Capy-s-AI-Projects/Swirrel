@@ -2,6 +2,7 @@
 
 use crate::gpu::{Dims, Gpu, Kernel, Volume, cells, groups};
 use crate::scene::Look;
+use crate::sim::cache::Snapshot;
 use crate::sim::{Shared, Simulation};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -143,6 +144,12 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, gpu: &Gpu, shared: &Shared, sim: &Simulation, camera: &Camera, look: &Look) {
+        self.draw_frame(gpu, shared, sim, None, camera, look);
+    }
+
+    /// Draws a kept frame in place of the simulation's current one.
+    pub fn draw_frame(&mut self, gpu: &Gpu, shared: &Shared, sim: &Simulation, kept: Option<&Snapshot>, camera: &Camera, look: &Look) {
+        let (field, occupancy) = kept.map_or((sim.field(), sim.occupancy()), |s| (&s.field, &s.occupancy));
         let size = self.size();
         self.frame = self.frame.wrapping_add(1);
         let view = View {
@@ -191,8 +198,8 @@ impl Renderer {
         let clamped = || (3, wgpu::BindingResource::Sampler(&shared.clamped));
         let mesh = || (4, shared.meshes.res());
         let view = || (5, self.view.as_entire_binding());
-        let field = || (6, sim.field().res());
-        let occ = || (7, sim.occupancy().res());
+        let field_in = || (6, field.res());
+        let occ = || (7, occupancy.res());
         let image = || (11, wgpu::BindingResource::TextureView(&self.image_view));
         let mut enc = gpu.encoder();
         {
@@ -202,22 +209,22 @@ impl Renderer {
             match sim {
                 Simulation::Gas(_) => {
                     let b = self.light.bind(gpu, &[
-                        sim_u(), clamped(), mesh(), view(), field(), occ(), (10, l.light.res()),
+                        sim_u(), clamped(), mesh(), view(), field_in(), occ(), (10, l.light.res()),
                     ]);
                     self.light.run(&mut p, &b, groups(l.light.dims, g));
-                    let b = self.embers.bind(gpu, &[clamped(), view(), field(), (10, l.embers.res())]);
+                    let b = self.embers.bind(gpu, &[clamped(), view(), field_in(), (10, l.embers.res())]);
                     self.embers.run(&mut p, &b, groups(l.embers.dims, g));
                     let b = self.glow.bind(gpu, &[sim_u(), (9, l.embers.res()), (10, l.glow.res())]);
                     self.glow.run(&mut p, &b, groups(l.glow.dims, g));
                     let b = self.gas_image.bind(gpu, &[
-                        sim_u(), clamped(), mesh(), view(), field(), occ(), (8, l.light.res()), (9, l.glow.res()),
+                        sim_u(), clamped(), mesh(), view(), field_in(), occ(), (8, l.light.res()), (9, l.glow.res()),
                         image(),
                     ]);
                     self.gas_image.run(&mut p, &b, tiles);
                 }
                 Simulation::Liquid(_) => {
                     let b = self.liquid_image.bind(gpu, &[
-                        sim_u(), clamped(), mesh(), view(), field(), occ(), (9, l.glow.res()), image(),
+                        sim_u(), clamped(), mesh(), view(), field_in(), occ(), (9, l.glow.res()), image(),
                     ]);
                     self.liquid_image.run(&mut p, &b, tiles);
                 }

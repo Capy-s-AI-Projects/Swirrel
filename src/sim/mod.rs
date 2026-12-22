@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod gas;
 pub mod liquid;
 pub mod pressure;
@@ -31,7 +32,7 @@ impl Shared {
         };
         let n = NOISE as u32;
         let noise = gpu.volume_with("noise", [n; 3], RGBA16F, wgpu::TextureUsages::empty());
-        upload(gpu, &noise, &curl_noise());
+        upload(gpu, &noise, &curl_noise(), 0);
         let f = FIELD as u32;
         let meshes = gpu.volume_with(
             "meshes",
@@ -54,12 +55,11 @@ impl Shared {
         if want.is_empty() || want == self.loaded {
             return;
         }
-        let mut data = Vec::with_capacity(FIELD.pow(3) * MAX_MESHES);
-        for m in &want {
-            data.extend(m.sdf.iter().map(|&d| [d, 0.0, 0.0, 0.0]));
+        for (slot, m) in want.iter().enumerate() {
+            if self.loaded.get(slot) != Some(m) {
+                upload(gpu, &self.meshes, &m.field, slot * FIELD);
+            }
         }
-        data.resize(FIELD.pow(3) * MAX_MESHES, [1.0, 0.0, 0.0, 0.0]);
-        upload(gpu, &self.meshes, &data);
         self.loaded = want;
     }
 }
@@ -257,11 +257,15 @@ impl Simulation {
     }
 }
 
-fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]]) {
+/// Fills whole layers of a volume, starting at layer `z`.
+fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]], z: usize) {
     let half: Vec<[half::f16; 4]> = data.par_iter().map(|p| p.map(half::f16::from_f32)).collect();
-    let size = v.texture.size();
+    let mut size = v.texture.size();
+    size.depth_or_array_layers = data.len() as u32 / (size.width * size.height);
+    let mut to = v.texture.as_image_copy();
+    to.origin.z = z as u32;
     gpu.queue.write_texture(
-        v.texture.as_image_copy(),
+        to,
         bytemuck::cast_slice(&half),
         wgpu::TexelCopyBufferLayout {
             offset: 0,

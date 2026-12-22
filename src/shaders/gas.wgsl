@@ -116,7 +116,9 @@ fn forces(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var i = 0u; i < S.emitter_count; i++) {
             let em = S.emitters[i];
             let m = emitter_mask(em, world);
-            v[a] = mix(v[a], em.vel[a], (1.0 - exp(-em.rate * S.dt)) * m * f32(any(em.vel != vec3(0.0))));
+            if (m <= 0.0) { continue; }
+            let push = em.vel + shape_velocity(em.shape, world);
+            v[a] = mix(v[a], push[a], (1.0 - exp(-em.rate * S.dt)) * m * f32(any(push != vec3(0.0))));
         }
     }
     v *= exp(-S.params[2].w * S.dt);
