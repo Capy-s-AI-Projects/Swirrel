@@ -1440,7 +1440,7 @@ class Helper:
         scene = self.scene
         with _Changed() as change:
             change(scene.render, film_transparent=False)
-            change(scene.cycles, samples=32, max_bounces=4, use_denoising=True)
+            change(scene.cycles, samples=8, max_bounces=4, use_denoising=True)
             change(scene.eevee, taa_render_samples=8)
             if not hasattr(self.camera.data, "panorama_type"):
                 # Older versions of EEVEE cannot look all around.
@@ -1523,7 +1523,9 @@ class Helper:
             material.use_transparent_shadow = True
         mesh.materials.append(material)
         item = self.add("Swirrel shadow", mesh)
-        item.visible_camera = item.visible_glossy = item.visible_transmission = item.visible_volume_scatter = False
+        # Only shadows need them. Every other ray would have to pass through them all, which is slow.
+        item.visible_camera = item.visible_diffuse = item.visible_glossy = False
+        item.visible_transmission = item.visible_volume_scatter = False
         cycles = self.scene.cycles
         cycles.transparent_max_bounces = min(max(cycles.transparent_max_bounces, 8) + count, 1024)
         return item

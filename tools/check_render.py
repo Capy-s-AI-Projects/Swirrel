@@ -76,7 +76,7 @@ def save(tag, *pictures):
     row = np.concatenate([p[::-1] for p in pictures], 1)
     image = bpy.data.images.new(tag, row.shape[1], row.shape[0], float_buffer=True)
     image.pixels.foreach_set(row.astype(np.float32).ravel())
-    settings.file_format = "PNG"
+    settings.file_format, settings.color_depth = "PNG", "8"
     image.save_render(os.path.join(out, f"{name}_{tag}.png"), scene=scene)
     settings.file_format, settings.color_depth = "OPEN_EXR", "32"
     bpy.data.images.remove(image)
