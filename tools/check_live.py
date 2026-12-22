@@ -83,15 +83,18 @@ def story():
     place.view_perspective = "PERSP"
     place.view_location = [sum(c[i] for c in fluid.bound_box) / 8 for i in range(3)]
     place.view_distance = max(fluid.dimensions) * 3
-    del made[:]
-    start = time.monotonic()
-    turns = 12
+    yield settled
+    # EEVEE starts with a size when it is first asked for it.
+    turns, made[:] = 30, []
+    times = [time.monotonic()]
     for i in range(turns):
         count = len(made)
         place.view_rotation = Quaternion((0, 0, 1), i * 0.05) @ Quaternion((1, 0, 0), 1.2)
         yield lambda: len(made) > count
-    took = time.monotonic() - start
-    print(f"while orbiting: {turns / took:.1f} pictures a second, the last at {made[-1][1]['size']}", flush=True)
+        times.append(time.monotonic())
+    pace = 1 / float(np.median(np.diff(times)))
+    print(f"while orbiting: {pace:.1f} pictures a second, the last at {made[-1][1]['size']}", flush=True)
+    print("each took:", ", ".join(f"{t:.3f} s at {j['size'][0]}x{j['size'][1]}" for t, j, _ in made), flush=True)
     yield settled
     seen = made[-1][2]
 

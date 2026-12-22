@@ -26,7 +26,9 @@ needs new firelight and shadows.
 
 With EEVEE, the helper keeps EEVEE's own viewport running where nobody sees it, instead of rendering: a render
 starts from nothing each time, however small it is. Depth comes from a copy of the view layer without lamps, as
-each pixel's place in the world. Shadows are half as fine until the last, sharpest picture. If this does not work
+each pixel's place in the world. Shadows are half as fine until the last, sharpest picture. EEVEE
+takes a second or so to start with each new size, so there are only three, and smaller ones are used only while
+they save time. If this does not work
 somewhere, the live view goes back to renders by itself. It always does for a transparent film, and in Blender 4.
 
 Measured on a computer without a graphics card, a 420x280 view of a campfire:

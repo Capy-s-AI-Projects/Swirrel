@@ -1020,9 +1020,11 @@ def _on_render_end(scene, *_):
 # How large and how fine: the share of the viewport's size, and the most samples.
 STEPS = {"EEVEE": ((0.5, 1), (1, 4), (1, 16)), "CYCLES": ((0.5, 2), (1, 16), (1, 64))}
 # The sizes to choose from while things move. Only a few, because EEVEE takes a while to start with each.
-SHARES = (0.2, 0.35, 0.5, 0.7, 1)
+SHARES = (0.25, 0.5, 1)
 # Seconds a picture should take while things move.
-QUICK = {"EEVEE": 0.05, "CYCLES": 0.12}
+QUICK = 0.1
+# Seconds of stillness before the sharp ones. They take longer, and would be in the way of the next quick one.
+STILL = 0.25
 
 
 def _settings(scene):
@@ -1038,6 +1040,7 @@ class View:
     def __init__(self):
         self.fluids = self.lamps = None
         self.wanted = self.made = None
+        self.moved = 0
         self.step = 0
         self.pixels = self.texture = None
 
@@ -1052,6 +1055,7 @@ class View:
             # Without perspective the viewport also sees what is behind it.
             place = place @ Matrix.Translation((0, 0, space.clip_end / 2))
         scene, layer = context.scene, context.view_layer
+        before = self.wanted
         self.wanted = {
             "scene": scene.name_full, "layer": layer.name, "rest": scene.swirrel.rest,
             "settings": _settings(scene),
@@ -1069,6 +1073,8 @@ class View:
             },
             "eye": eye_from(lens, place),
         }
+        if self.wanted != before:
+            self.moved = time.monotonic()
 
     def steps(self, scene):
         rest = scene.swirrel.rest
@@ -1087,7 +1093,9 @@ class Live:
         self.views = weakref.WeakSet()
         self.edits = 0
         self.trouble = ""
-        self.share = {rest: 2 for rest in REST}
+        self.share = {rest: 1 for rest in REST}
+        # How long each size took.
+        self.times = {rest: {} for rest in REST}
         self.last_size = None
         # Set once keeping EEVEE running has failed here.
         self.plain = False
@@ -1131,7 +1139,7 @@ class Live:
         steps = view.steps(scene)
         if view.made != wanted:
             view.step = 0
-        elif view.step >= len(steps):
+        elif view.step >= len(steps) or time.monotonic() - view.moved < STILL:
             return False
         share, samples = steps[view.step]
         size = [max(round(n * (SHARES[self.share[wanted["rest"]]] if view.step == 0 else share)), 8) for n in wanted["size"]]
@@ -1190,8 +1198,7 @@ class Live:
             if view.step == 0 and "plan" not in job:
                 rest = view.made["rest"]
                 if job["size"] == self.last_size:
-                    share, speed = self.share[rest], result["took"] / QUICK[rest]
-                    self.share[rest] = min(max(share + (speed < 0.4) - (speed > 1.3), 0), len(SHARES) - 1)
+                    self.share[rest] = self._next_share(self.times[rest], self.share[rest], result["took"])
                 self.last_size = job["size"]
             view.pixels = result["pixels"]
             view.step += 1
@@ -1199,6 +1206,17 @@ class Live:
             for area in window.screen.areas:
                 if area.type == "VIEW_3D" and area.spaces.active.shading.type == "RENDERED":
                     area.tag_redraw()
+
+    @staticmethod
+    def _next_share(times, share, took):
+        """Smaller only while that saves time, and larger when there is time to spare."""
+        times[share] = took
+        larger, smaller = times.get(share + 1), times.get(share - 1)
+        if share + 1 < len(SHARES) and (took < QUICK * 0.3 or larger and larger * 0.7 < took):
+            return share + 1
+        if share > 0 and took > QUICK * 2 and (smaller is None or smaller < took * 0.7):
+            return share - 1
+        return share
 
     def close(self):
         if bpy.app.timers.is_registered(self.tick):
