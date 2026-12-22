@@ -38,7 +38,7 @@ Building it yourself with `cargo run --release` avoids this entirely.
       everything in place. Switch the viewport to Rendered and play.
 - [ ] **From Blender.** Choose **File > Add Swirrel to Blender** with Blender closed. In Blender, press N,
       open the Swirrel tab, select something animated and press **Send to Swirrel**. Connect the node that
-      appears to an emitter, then use **Fit domain to shapes** on the solver.
+      appears to an emitter, and the domain should fit itself around it.
 - [ ] **Back into Blender.** Export for Blender with **Export only**, then press **Bring in simulation** in the
       Swirrel tab.
 - [ ] **Video.** Export a video and open it in QuickTime. Press F12 for a single picture.

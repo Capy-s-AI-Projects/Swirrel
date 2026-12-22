@@ -36,6 +36,7 @@ pub struct Bake {
 
 struct Job {
     path: PathBuf,
+    fps: f32,
     volumes: Volumes,
     voxel: f32,
     origin: [f64; 3],
@@ -115,6 +116,7 @@ impl Bake {
             self.done += 1;
             let job = Job {
                 path: self.dir.join(format!("{}_{:04}.vdb", self.name, self.done)),
+                fps: self.project.fps,
                 volumes,
                 voxel: scene.domain.voxel(),
                 origin: scene.domain.origin().to_array().map(f64::from),
@@ -169,10 +171,12 @@ impl Bake {
             "fps": self.project.fps,
             "velocity": self.velocity,
             "voxel": self.first.domain.voxel(),
+            "domain": { "origin": self.first.domain.origin().to_array(), "size": self.first.domain.extent().to_array() },
             "look": {
                 "color": l.color, "density": l.density, "anisotropy": l.anisotropy, "flame": l.flame,
                 "kelvin": l.kelvin, "clarity": l.clarity, "ior": l.ior,
                 "sun": l.sun, "sun_direction": l.sun_dir, "ambient": l.ambient, "background": l.background,
+                "exposure": l.exposure, "ground": l.ground,
             },
             "camera": { "eye": c.eye(), "target": c.target, "fov": c.fov },
         })
@@ -182,25 +186,39 @@ impl Bake {
 impl Job {
     fn write(self) -> Result<u64> {
         let v = self.voxel;
+        // Within an eighth of a cell per frame, far less than motion blur can show.
+        let drift = v * self.fps / 4.0;
         let size = |d: [u32; 3]| d.map(|n| n as usize);
         let bytes = match &self.volumes {
             Volumes::Gas { dims, scalars, faces } => {
                 let [nx, ny, _] = size(*dims);
-                let channel = |c: usize| move |i: usize| scalars[i][c].to_f32();
-                let (density, temperature, flame) = (channel(0), channel(1), channel(3));
-                // Average the two faces around each cell, and only where there is something to see.
+                let channel = |c: usize| move |i: usize| rounded(scalars[i][c].to_f32());
+                let (density, flame) = (channel(0), channel(3));
+                // Heat and movement matter only where there is something to see.
+                let seen = |i: usize| scalars[i][0].to_f32().max(scalars[i][3].to_f32()) >= 0.002;
+                let temperature = |i: usize| if seen(i) { rounded(scalars[i][1].to_f32()) } else { 0.0 };
+                // Motion blur needs no more than the average of every 2 x 2 x 2 cells. One ring further out
+                // keeps the edges of the smoke from slowing down.
+                let half = size(*dims).map(|n| n / 2);
+                let block = |i: usize| [i % half[0], i / half[0] % half[1], i / half[0] / half[1]];
+                let inner = |c: [usize; 3]| (0..8).map(move |k| c[0] * 2 + k % 2 + nx * (c[1] * 2 + k / 2 % 2 + ny * (c[2] * 2 + k / 4)));
+                let busy: Vec<bool> = (0..if self.velocity { half.iter().product() } else { 0 }).into_par_iter().map(|i| inner(block(i)).any(seen)).collect();
                 let velocity = |i: usize| {
-                    let s = scalars[i];
-                    if s[0].to_f32().max(s[3].to_f32()) < 1e-3 {
+                    let c = block(i);
+                    let around = |a: usize| c[a].saturating_sub(1)..=(c[a] + 1).min(half[a] - 1);
+                    if !around(2).any(|z| around(1).any(|y| around(0).any(|x| busy[x + half[0] * (y + half[1] * z)]))) {
                         return [0.0; 3];
                     }
-                    let (x, y, z) = (i % nx, i / nx % ny, i / nx / ny);
-                    let f = |x: usize, y: usize, z: usize, c: usize| faces[x + (nx + 1) * (y + (ny + 1) * z)][c].to_f32();
-                    [
-                        0.5 * (f(x, y, z, 0) + f(x + 1, y, z, 0)),
-                        0.5 * (f(x, y, z, 1) + f(x, y + 1, z, 1)),
-                        0.5 * (f(x, y, z, 2) + f(x, y, z + 1, 2)),
-                    ]
+                    let mut sum = [0.0; 3];
+                    for i in inner(c) {
+                        let (x, y, z) = (i % nx, i / nx % ny, i / nx / ny);
+                        // Each cell's velocity is the average of the two faces around it.
+                        let f = |x: usize, y: usize, z: usize, c: usize| faces[x + (nx + 1) * (y + (ny + 1) * z)][c].to_f32();
+                        sum[0] += f(x, y, z, 0) + f(x + 1, y, z, 0);
+                        sum[1] += f(x, y, z, 1) + f(x, y + 1, z, 1);
+                        sum[2] += f(x, y, z, 2) + f(x, y, z + 1, 2);
+                    }
+                    sum.map(|c| to_step(c / 16.0, drift))
                 };
                 let grid = |name, data| vdb::Grid { name, dims: size(*dims), voxel: v as f64, origin: self.origin, data, threshold: 1e-3 };
                 let mut grids = vec![
@@ -209,7 +227,7 @@ impl Job {
                     grid("flame", vdb::Data::Float(&flame)),
                 ];
                 if self.velocity {
-                    grids.push(grid("velocity", vdb::Data::Vec3(&velocity)));
+                    grids.push(vdb::Grid { dims: half, voxel: 2.0 * v as f64, ..grid("velocity", vdb::Data::Vec3(&velocity)) });
                 }
                 vdb::encode(&grids)
             }
@@ -223,14 +241,40 @@ impl Job {
                     (0..3).all(|a| c[a] >= 1 && c[a] <= d[a]).then(|| c[0] - 1 + d[0] * (c[1] - 1 + d[1] * (c[2] - 1)))
                 };
                 let fine = v as f64 * dims_ratio();
-                let surface = |i: usize| source(i).map_or(0.0, |i| field[i][3].to_f32());
-                let velocity = |i: usize| {
-                    source(i).filter(|&i| field[i][3].to_f32() > 0.05).map_or([0.0; 3], |i| std::array::from_fn(|c| field[i][c].to_f32()))
+                // Only values around the surface shape it. Further away, full or empty is all there is to say.
+                let near = near_surface(field, d);
+                let surface = |i: usize| {
+                    source(i).map_or(0.0, |i| match (near[i], field[i][3].to_f32()) {
+                        // Halfway between steps, so nothing lands exactly on the surface or crosses it.
+                        (true, fill) if fill >= 1.0 / 256.0 => ((fill * 256.0).floor() + 0.5) / 256.0,
+                        (true, _) => 0.0,
+                        (false, fill) => (fill > 0.5) as u32 as f32,
+                    })
                 };
-                let grid = |name, data| vdb::Grid { name, dims: pad, voxel: fine, origin: self.origin.map(|o| o - fine), data, threshold: 1e-3 };
-                let mut grids = vec![grid("surface", vdb::Data::Float(&surface))];
+                // The solver moves liquid on a grid this much coarser than the surface it draws.
+                let n = crate::sim::liquid::DETAIL as usize;
+                let coarse = d.map(|x| x / n);
+                let velocity = |i: usize| {
+                    let c = [i % coarse[0], i / coarse[0] % coarse[1], i / coarse[0] / coarse[1]];
+                    let (mut sum, mut weight, mut close) = ([0.0; 3], 0.0, false);
+                    for k in 0..n * n * n {
+                        let i = c[0] * n + k % n + d[0] * (c[1] * n + k / n % n + d[1] * (c[2] * n + k / n / n));
+                        let w = field[i][3].to_f32();
+                        close |= near[i];
+                        if w > 0.05 {
+                            weight += w;
+                            (0..3).for_each(|a| sum[a] += w * field[i][a].to_f32());
+                        }
+                    }
+                    if close && weight > 0.0 { sum.map(|s| to_step(s / weight, drift)) } else { [0.0; 3] }
+                };
+                let mut grids = vec![vdb::Grid {
+                    name: "surface", dims: pad, voxel: fine, origin: self.origin.map(|o| o - fine), data: vdb::Data::Float(&surface), threshold: 1e-3,
+                }];
                 if self.velocity {
-                    grids.push(grid("velocity", vdb::Data::Vec3(&velocity)));
+                    grids.push(vdb::Grid {
+                        name: "velocity", dims: coarse, voxel: v as f64, origin: self.origin, data: vdb::Data::Vec3(&velocity), threshold: 1e-3,
+                    });
                 }
                 vdb::encode(&grids)
             }
@@ -238,6 +282,45 @@ impl Job {
         std::fs::write(&self.path, &bytes).with_context(|| format!("could not write {}", self.path.display()))?;
         Ok(bytes.len() as u64)
     }
+}
+
+fn to_step(v: f32, step: f32) -> f32 {
+    (v / step).round() * step
+}
+
+/// Drops the last digits, which are noise that will not compress. Keeps every value within 1.6%, or
+/// within 0.002 for the faintest. Light crosses many cells, so the errors average out.
+fn rounded(v: f32) -> f32 {
+    let exponent = (v.to_bits() >> 23 & 0xff) as i32 - 127;
+    to_step(v, 2f32.powi((exponent - 5).max(-8)))
+}
+
+/// Cells with the liquid's surface less than three cells away.
+fn near_surface(field: &[[f16; 4]], d: [usize; 3]) -> Vec<bool> {
+    // Bit 0: something empty is close. Bit 1: something full is.
+    let mut seen: Vec<u8> = field.par_iter().map(|v| if v[3].to_f32() > 0.5 { 2 } else { 1 }).collect();
+    let step = [1, d[0], d[0] * d[1]];
+    for a in 0..3 {
+        let from = seen;
+        seen = (0..from.len())
+            .into_par_iter()
+            .map(|i| {
+                let at = i / step[a] % d[a];
+                (at.saturating_sub(2)..=(at + 2).min(d[a] - 1)).fold(0, |s, k| s | from[i + k * step[a] - at * step[a]])
+            })
+            .collect();
+    }
+    // Past the walls is empty.
+    seen.par_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let edge = (0..3).any(|a| {
+                let at = i / step[a] % d[a];
+                at < 2 || at + 2 >= d[a]
+            });
+            *s == 3 || (*s == 2 && edge)
+        })
+        .collect()
 }
 
 fn dims_ratio() -> f64 {
@@ -252,6 +335,17 @@ pub fn total(values: &[[f16; 4]], channel: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounding_stays_close() {
+        for i in 0..4000 {
+            let v = 1.7f32.powf(i as f32 / 200.0 - 12.0);
+            let r = rounded(v);
+            assert!((r - v).abs() <= (v * 0.0157).max(0.002), "{v} became {r}");
+            assert_eq!(rounded(r), r);
+        }
+        assert_eq!(rounded(0.0), 0.0);
+    }
 
     #[test]
     fn names_and_folders_are_safe() {

@@ -27,7 +27,7 @@ for item in scene.objects:
         print("frame file", os.path.basename(volume.grids.frame_filepath), [g.name for g in volume.grids])
         assert volume.velocity_grid == "velocity", "velocity not set up"
         assert volume.grids.frame_filepath.endswith(f"_{frame:04}.vdb"), "wrong frame"
-    if item.type == "MESH":
+    if item.type == "MESH" and item.name != "Swirrel ground":
         mesh = item.evaluated_get(graph).to_mesh()
         size = [max(v.co[a] for v in mesh.vertices) - min(v.co[a] for v in mesh.vertices) for a in range(3)]
         print("surface", len(mesh.vertices), "vertices, size", [round(s, 2) for s in size])

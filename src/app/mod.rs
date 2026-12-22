@@ -151,6 +151,10 @@ struct App {
     saved: Project,
     /// The graph after the last finished edit, and what came before and after it.
     settled: Graph,
+    /// The timeline the box was last fitted for. None fits it again.
+    fitted: Option<(u32, f32)>,
+    /// The Scale last suggested, to tell it from one set by hand.
+    auto_scale: f32,
     undo: Vec<Graph>,
     redo: Vec<Graph>,
 
@@ -240,6 +244,8 @@ impl App {
             settings,
             saved: project.clone(),
             settled: project.graph.clone(),
+            fitted: None,
+            auto_scale: 1.0,
             project,
             path: None,
             undo: vec![],
@@ -299,6 +305,7 @@ impl App {
     fn replace(&mut self, project: Project, path: Option<PathBuf>) {
         self.saved = project.clone();
         self.settled = project.graph.clone();
+        self.fitted = None;
         self.project = project;
         self.path = path;
         self.undo.clear();
@@ -377,6 +384,9 @@ impl App {
     /// Records an undo step once an edit has finished, so one drag is one step.
     fn track_edits(&mut self, ctx: &egui::Context) {
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused() || self.transform.is_some() || self.view.busy();
+        if !busy {
+            self.fit_domain();
+        }
         if !busy && self.project.graph != self.settled {
             let before = std::mem::replace(&mut self.settled, self.project.graph.clone());
             self.undo.push(before);
@@ -384,6 +394,58 @@ impl App {
                 self.undo.remove(0);
             }
             self.redo.clear();
+        }
+    }
+
+    /// Keeps the box around the shapes while Fit to shapes is on. A model from outside switches it on when
+    /// it is first connected, and sizing the box by hand switches it off.
+    fn fit_domain(&mut self) {
+        let span = (self.project.frames, self.project.fps);
+        let edited = self.project.graph != self.settled;
+        if !edited && self.fitted == Some(span) {
+            return;
+        }
+        let opened = self.fitted.is_none() && !edited;
+        self.fitted = Some(span);
+        let Some(fit) = self.project.graph.fit(span.0, span.1, &mut self.meshes) else { return };
+        let id = fit.solver;
+        // A Scale set by hand is left alone.
+        let own_scale = self.project.graph.value(id, "scale") == Value::Float(self.auto_scale);
+        self.auto_scale = fit.scale;
+        if opened {
+            return;
+        }
+        let on = |g: &Graph| g.nodes.contains_key(&id) && g.value(id, "fit") == Value::Bool(true);
+        let sized = |g: &Graph| ["base", "size"].map(|k| g.value(id, k));
+        let (now, before) = (&self.project.graph, &self.settled);
+        let known = if before.nodes.contains_key(&id) { before.models_of(id) } else { vec![] };
+        let arrived = now.models_of(id).into_iter().any(|m| !known.contains(&m));
+        if arrived {
+            self.project.graph.set(id, "fit", Value::Bool(true));
+        } else if on(now) && on(before) && sized(now) != sized(before) {
+            self.project.graph.set(id, "fit", Value::Bool(false));
+        }
+        if !on(&self.project.graph) {
+            return;
+        }
+        let fresh = arrived || !on(&self.settled);
+        self.project.graph.apply(&fit);
+        if fresh || own_scale {
+            self.project.graph.set(id, "scale", Value::Float(fit.scale));
+        }
+        if fresh {
+            self.project.camera.frame(fit.base.into(), fit.size.into());
+        }
+        if arrived {
+            let mut text = "The domain now fits your object".to_string();
+            if fit.scale != 1.0 {
+                text += &format!(". Scale {} keeps the fluid lively at this size", fit.scale);
+            }
+            let Value::Float(cells) = self.project.graph.value(id, "resolution") else { return };
+            if cells * fit.widest / fit.size.into_iter().fold(0.0, f32::max) < 16.0 {
+                text += ". Raise Resolution for more detail, as it travels far";
+            }
+            self.say(text);
         }
     }
 
@@ -589,6 +651,7 @@ impl App {
     fn reload(&mut self, path: &str) {
         self.meshes.forget(path);
         // The graph has not changed, but what it stands for has.
+        self.fitted = Some((0, 0.0));
         self.given = Default::default();
     }
 
@@ -1214,9 +1277,6 @@ impl eframe::App for App {
             });
             if let Some(path) = asked.reload {
                 self.reload(&path);
-            }
-            if asked.fit && !self.project.graph.fit_domain(id, self.project.frames, self.project.fps, &mut self.meshes) {
-                self.say("Connect a shape first");
             }
             if asked.hold {
                 self.seek(self.playhead);

@@ -3,7 +3,7 @@
 
 use super::theme;
 use super::timeline::diamond;
-use crate::graph::{Graph, Issue, Kind, NodeId, NodeType, Param, Socket, Value};
+use crate::graph::{Graph, Issue, Kind, NodeId, Param, Socket, Value};
 use crate::keys::Moment;
 use eframe::egui::{self, Align, Color32, DragValue, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, vec2};
 
@@ -17,8 +17,6 @@ pub struct Asked {
     pub reload: Option<String>,
     /// A keyed value was changed, so playback should wait.
     pub hold: bool,
-    /// Size this solver's box around its shapes.
-    pub fit: bool,
 }
 
 pub fn show(ui: &mut Ui, g: &mut Graph, id: NodeId, issues: &[Issue], at: Moment) -> Asked {
@@ -36,10 +34,6 @@ pub fn show(ui: &mut Ui, g: &mut Graph, id: NodeId, issues: &[Issue], at: Moment
     for i in issues.iter().filter(|i| i.node == Some(id)) {
         ui.add_space(2.0);
         ui.label(RichText::new(&i.text).color(theme::WARN));
-    }
-    if matches!(g.nodes[&id].kind, NodeType::Gas | NodeType::Liquid) {
-        ui.add_space(4.0);
-        asked.fit = ui.button("Fit domain to shapes").on_hover_text("Makes the box just big enough for the connected shapes, wherever they move").clicked();
     }
     ui.add_space(6.0);
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {

@@ -142,7 +142,7 @@ impl NodeType {
     /// Whether a setting can change during a run. The grid cannot, and neither can start times.
     pub fn animates(self, p: &Param) -> bool {
         let fixed: &[&str] = match self {
-            Self::Gas | Self::Liquid => &["base", "size", "resolution", "max_particles", "quality", "smoothing"],
+            Self::Gas | Self::Liquid => &["base", "size", "scale", "resolution", "max_particles", "quality", "smoothing"],
             Self::Emitter | Self::LiquidSource => &["start", "length"],
             _ => &[],
         };
@@ -166,8 +166,10 @@ impl NodeType {
         let domain = |size, open_sides| {
             vec![
                 int("resolution", "Resolution", 128.0, 16.0, 512.0, "Cells along the longest side. The main speed and detail control"),
-                vec3("size", "Domain size", size, 0.05, BIG, "m", "The box the simulation lives in"),
+                toggle("fit", "Fit to shapes", false, "Keeps the box just big enough for the connected shapes, wherever they move"),
+                vec3("size", "Domain size", size, 0.01, BIG, "m", "The box the simulation lives in"),
                 vec3("base", "Domain base", [0.0; 3], -BIG, BIG, "m", "Centre of the box's floor"),
+                float("scale", "Scale", 1.0, 0.01, 1000.0, "×", "1 moves as in real life, where big things look slow. 10 makes something 10 times bigger move like the small one"),
                 toggle("open_top", "Open top", true, "Fluid can leave through the top"),
                 toggle("open_sides", "Open sides", open_sides, "Fluid can leave through the sides"),
                 toggle("open_floor", "Open floor", false, "Fluid can leave through the floor"),
@@ -473,6 +475,27 @@ impl MeshCache {
     }
 }
 
+/// A solver's box sized to its shapes.
+pub struct Fit {
+    pub solver: NodeId,
+    pub base: [f32; 3],
+    pub size: [f32; 3],
+    /// A good Scale for shapes this big.
+    pub scale: f32,
+    /// Length of the widest source.
+    pub widest: f32,
+}
+
+/// Fire on a skyscraper would barely seem to move, and on a coin it would be gone in a blink. Anything
+/// from the size of a hand to a car is left true to life, the rest moves as if it were a metre wide.
+fn natural_scale(widest: f32) -> f32 {
+    if (0.15..=5.0).contains(&widest) {
+        return 1.0;
+    }
+    let unit = 10f32.powf(widest.log10().floor() - 1.0);
+    ((widest / unit).round() * unit).clamp(0.01, 1000.0)
+}
+
 impl Graph {
     /// The part that decides what the simulation does. Looks and node positions do not.
     pub fn physics(&self) -> Graph {
@@ -494,32 +517,75 @@ impl Graph {
         })
     }
 
-    /// Sizes a solver's box to hold every shape connected to it, for as long as they move, with room for
-    /// the fluid to spread. Returns false if there is nothing to go by.
-    pub fn fit_domain(&mut self, id: NodeId, last: u32, fps: f32, meshes: &mut MeshCache) -> bool {
-        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    /// The solver whose fluid the Output shows.
+    pub fn solver(&self) -> Option<NodeId> {
+        let out = *self.nodes.iter().find(|(_, n)| n.kind == NodeType::Output)?.0;
+        let solver = self.link_into(self.link_into(out, "look")?, "fluid")?;
+        matches!(self.nodes.get(&solver)?.kind, NodeType::Gas | NodeType::Liquid).then_some(solver)
+    }
+
+    /// Models from outside that a solver uses, as sources or colliders.
+    pub fn models_of(&self, solver: NodeId) -> Vec<NodeId> {
+        let from = |to, key: &str| self.links_into(to, key).collect::<Vec<_>>();
+        let mut all = from(solver, "colliders");
+        all.extend(from(solver, "sources").into_iter().flat_map(|s| from(s, "shape")));
+        all.retain(|id| self.nodes.get(id).is_some_and(|n| matches!(n.kind, NodeType::Mesh | NodeType::BlenderObject)));
+        all
+    }
+
+    /// The box that holds the shapes connected to the solver, for as long as they move, with room for the
+    /// fluid to spread. Nothing if there is no shape to go by.
+    pub fn fit(&self, last: u32, fps: f32, meshes: &mut MeshCache) -> Option<Fit> {
+        let id = self.solver()?;
+        let none = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let join = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
+        let (mut sources, mut widest) = (none, 0f32);
+        let mut colliders: Vec<((Vec3, Vec3), f32)> = vec![];
         for i in 0..24 {
             let frame = 1 + (last - 1) * i / 23;
-            let Ok((s, _)) = self.evaluate(Moment::frame(frame, fps).time, fps, meshes) else { return false };
-            for s in s.emitters.iter().map(|e| &e.shape).chain(&s.colliders) {
+            let (s, _) = self.evaluate(Moment::frame(frame, fps).time, fps, meshes).ok()?;
+            let bounds = |s: &Shape| {
                 let m = turned(s.rot);
                 let half = (m.x_axis.abs() * s.size.x + m.y_axis.abs() * s.size.y + m.z_axis.abs() * s.size.z) * 0.5;
-                (lo, hi) = (lo.min(s.pos - half), hi.max(s.pos + half));
+                (s.pos - half, s.pos + half)
+            };
+            for e in &s.emitters {
+                sources = join(sources, bounds(&e.shape));
+                widest = widest.max(e.shape.size.max_element());
             }
+            colliders.extend(s.colliders.iter().map(|c| (bounds(c), c.size.max_element())));
         }
-        if !lo.is_finite() || !hi.is_finite() {
-            return false;
+        // A floor or a room can be far bigger than the action, and must not stretch the box to its size.
+        let most = if widest > 0.0 { widest.max((sources.1 - sources.0).max_element()) * 3.0 } else { f32::INFINITY };
+        let (lo, hi) = colliders.iter().filter(|c| c.1 <= most).fold(sources, |a, c| join(a, c.0));
+        if widest == 0.0 {
+            widest = colliders.iter().map(|c| c.1).fold(0.0, f32::max);
+        }
+        if !lo.is_finite() || !hi.is_finite() || widest <= 0.0 {
+            return None;
         }
         let gas = self.nodes[&id].kind == NodeType::Gas;
         let big = (hi - lo).max_element();
         let side = big * if gas { 0.3 } else { 0.35 };
-        // Blender's ground is at zero, so rest the box there unless something reaches lower.
-        let floor = lo.z.min(0.0);
+        // Blender's ground is at zero, so rest the box there. Objects that float high above it, or
+        // reach below it, take the floor with them.
+        let floor = if lo.z > big * 2.0 { lo.z - big * 0.5 } else { lo.z.min(0.0) };
         let top = hi.z + big * if gas { 0.7 } else { 0.2 };
-        let round = |v: f32| (v * 100.0).ceil() / 100.0;
-        self.set(id, "base", Value::Vec3([round((lo.x + hi.x) * 0.5), round((lo.y + hi.y) * 0.5), -round(-floor)]));
-        self.set(id, "size", Value::Vec3([round(hi.x - lo.x + side * 2.0), round(hi.y - lo.y + side * 2.0), round(top - floor)]));
-        true
+        // Neat numbers, whatever the size.
+        let unit = 10f32.powf(big.log10().floor() - 2.0);
+        let up = |v: f32| (v / unit).ceil() * unit + 0.0;
+        Some(Fit {
+            solver: id,
+            base: [up((lo.x + hi.x) * 0.5), up((lo.y + hi.y) * 0.5), 0.0 - up(-floor)],
+            size: [up(hi.x - lo.x + side * 2.0), up(hi.y - lo.y + side * 2.0), up(top - floor)],
+            scale: natural_scale(widest),
+            widest,
+        })
+    }
+
+    pub fn apply(&mut self, fit: &Fit) {
+        self.set(fit.solver, "base", Value::Vec3(fit.base));
+        self.set(fit.solver, "size", Value::Vec3(fit.size));
     }
 
     pub fn add(&mut self, kind: NodeType, pos: [f32; 2]) -> NodeId {
@@ -961,6 +1027,10 @@ impl Eval<'_> {
             self.warn(look, if liquid { "Use a Liquid Look with the Liquid solver" } else { "Use a Gas Look with Smoke & Fire" });
         }
 
+        // Something k times bigger moves like the original if everything measured in metres grows by k.
+        // Rates per second, and shapes, which are already that big, stay as they are.
+        let k = self.f_at(solver, "scale", 0.0).max(1e-3);
+
         let open = |s: &Self, k, bits| if s.on(solver, k) { bits } else { 0 };
         // The grid is fixed for a whole run, so these read their value at the first frame.
         let domain = Domain {
@@ -972,7 +1042,7 @@ impl Eval<'_> {
         let s = |k| self.f(solver, k);
         let fluid = if liquid {
             Fluid::Liquid(LiquidParams {
-                gravity: s("gravity"),
+                gravity: s("gravity") * k,
                 splash: s("splash"),
                 viscosity: s("viscosity"),
                 max_particles: (self.f_at(solver, "max_particles", 0.0) * 1e6) as u32,
@@ -981,8 +1051,8 @@ impl Eval<'_> {
             })
         } else {
             Fluid::Gas(GasParams {
-                buoyancy: s("buoyancy"),
-                weight: s("weight"),
+                buoyancy: s("buoyancy") * k,
+                weight: s("weight") * k,
                 vorticity: s("vorticity"),
                 detail: s("detail"),
                 dissipation: s("dissipation"),
@@ -1007,8 +1077,14 @@ impl Eval<'_> {
         if sources.is_empty() {
             self.warn(solver, "Connect a source, or nothing will appear");
         }
-        let emitters = sources.into_iter().filter_map(|id| self.source(id, liquid)).collect();
-        let forces = forces.into_iter().filter_map(|id| self.force(id)).collect();
+        let grow = |e: Emitter| Emitter { vel: e.vel * k, noise_scale: e.noise_scale * k, ..e };
+        let emitters = sources.into_iter().filter_map(|id| self.source(id, liquid).map(grow)).collect();
+        let grow = |f: Force| match f.kind {
+            // Wind is a speed in `dir`, reached at a rate per second.
+            ForceKind::Wind => Force { dir: f.dir * k, ..f },
+            _ => Force { strength: f.strength * k, scale: f.scale * k, ..f },
+        };
+        let forces = forces.into_iter().filter_map(|id| self.force(id).map(grow)).collect();
         let colliders = colliders.into_iter().filter_map(|id| self.shape(id)).collect();
 
         let d = Look::default();
@@ -1017,11 +1093,11 @@ impl Eval<'_> {
         let (az, el) = (o("sun_angle").to_radians(), o("sun_height").to_radians());
         let look = Look {
             color: self.v(look, "color"),
-            density: l("density", d.density),
+            density: l("density", d.density) / k,
             anisotropy: l("anisotropy", d.anisotropy),
-            flame: l("flame", d.flame),
+            flame: l("flame", d.flame) / k,
             kelvin: l("kelvin", d.kelvin),
-            clarity: l("clarity", d.clarity),
+            clarity: l("clarity", d.clarity) * k,
             ior: l("ior", d.ior),
             sun_dir: Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()),
             sun: o("sun"),
@@ -1050,6 +1126,26 @@ mod tests {
 
     fn eval(g: &Graph, t: f32) -> (Scene, Vec<Issue>) {
         g.evaluate(t, 30.0, &mut MeshCache::default()).unwrap()
+    }
+
+    #[test]
+    fn the_box_ignores_a_huge_floor() {
+        let mut g = crate::presets::load("Campfire").unwrap().graph;
+        let solver = g.solver().unwrap();
+        g.links.retain(|l| l.input != "colliders");
+        let alone = g.fit(60, 30.0, &mut MeshCache::default()).unwrap();
+        let mut add = |size: [f32; 3], z: f32| {
+            let b = g.add(NodeType::Box, [0.0; 2]);
+            g.set(b, "size", Value::Vec3(size));
+            g.set(b, "pos", Value::Vec3([0.0, 0.0, z]));
+            assert!(g.connect(b, solver, "colliders"));
+            g.fit(60, 30.0, &mut MeshCache::default()).unwrap()
+        };
+        assert_eq!(add([80.0, 80.0, 0.1], -0.05).size, alone.size);
+        let log = add([0.9, 0.2, 0.2], 0.3);
+        assert!(log.size[0] > alone.size[0] && log.size[0] < 3.0, "{:?}", log.size);
+        assert_eq!((alone.scale, natural_scale(43.7)), (1.0, 44.0));
+        assert!((natural_scale(0.02) - 0.02).abs() < 1e-6);
     }
 
     #[test]

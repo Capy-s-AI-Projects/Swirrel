@@ -291,6 +291,18 @@ struct Pose {
     tris: Arc<Vec<[u32; 3]>>,
 }
 
+/// Whole numbers from a zip block that holds their first bytes, then their second bytes, and so on.
+fn unpack(data: &[u8], n: usize) -> Result<Vec<i32>> {
+    use std::io::Read;
+    let size = n.checked_mul(4).context("the file is damaged")?;
+    let mut raw = vec![];
+    flate2::read::ZlibDecoder::new(data).take(size as u64 + 1).read_to_end(&mut raw).context("the file is damaged")?;
+    if raw.len() != size {
+        bail!("the file is damaged");
+    }
+    Ok((0..n).map(|i| i32::from_le_bytes(std::array::from_fn(|b| raw[i + b * n]))).collect())
+}
+
 impl Clip {
     pub fn load(path: &Path) -> Result<Self> {
         Self::parse(&std::fs::read(path)?)
@@ -298,6 +310,10 @@ impl Clip {
 
     /// Layout, little endian: "SWIRMESH", version, fps, frame count, then per frame a vertex count, a
     /// triangle count (all ones repeats the last triangles), triangles and vertices.
+    ///
+    /// Version 2 adds a step size after the frame count, and its triangles and vertices are zip blocks of
+    /// whole numbers, vertices counted in steps. Each number is the change since the last frame where the
+    /// triangles repeat, and otherwise since the number, or vertex, before it.
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut rest = data.strip_prefix(b"SWIRMESH").context("this is not a Swirrel mesh")?;
         let mut take = |n: usize| -> Result<&[u8]> {
@@ -306,7 +322,8 @@ impl Clip {
             Ok(a)
         };
         let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-        if word(take(4)?) != 1 {
+        let version = word(take(4)?);
+        if !(1..=2).contains(&version) {
             bail!("this file needs a newer version of Swirrel");
         }
         let fps = f32::from_bits(word(take(4)?));
@@ -314,9 +331,45 @@ impl Clip {
         if !(fps > 0.0 && fps < 1e4) || count == 0 {
             bail!("the file is damaged");
         }
+        let packed = version == 2;
+        let step = if packed { f32::from_bits(word(take(4)?)) } else { 1.0 };
+        if !(step > 0.0 && step.is_finite()) {
+            bail!("the file is damaged");
+        }
         let mut frames: Vec<Pose> = vec![];
+        // The last frame's vertices, in steps.
+        let mut at: Vec<[i32; 3]> = vec![];
         for _ in 0..count {
             let (nv, nt) = (word(take(4)?) as usize, word(take(4)?));
+            if packed {
+                let mut block = |n: usize| -> Result<Vec<i32>> {
+                    let len = word(take(4)?) as usize;
+                    unpack(take(len)?, n)
+                };
+                let last = frames.last().map(|p| p.tris.clone());
+                let tris = if nt == u32::MAX {
+                    last.filter(|_| at.len() == nv).context("the file is damaged")?
+                } else {
+                    at = vec![];
+                    let mut sum = 0i32;
+                    let flat: Vec<u32> = block(nt as usize * 3)?.into_iter().map(|d| { sum = sum.wrapping_add(d); sum as u32 }).collect();
+                    Arc::new(flat.as_chunks::<3>().0.to_vec())
+                };
+                let change = block(nv * 3)?;
+                let change = change.as_chunks::<3>().0;
+                let add = |a: [i32; 3], b: [i32; 3]| std::array::from_fn(|i| a[i].wrapping_add(b[i]));
+                if nt == u32::MAX {
+                    at.iter_mut().zip(change).for_each(|(p, d)| *p = add(*p, *d));
+                } else {
+                    let mut p = [0; 3];
+                    at = change.iter().map(|d| { p = add(p, *d); p }).collect();
+                }
+                if tris.iter().flatten().any(|&i| i as usize >= nv) {
+                    bail!("the file is damaged");
+                }
+                frames.push(Pose { verts: at.iter().map(|p| Vec3::from(p.map(|c| c as f32 * step))).collect(), tris });
+                continue;
+            }
             let tris = if nt == u32::MAX {
                 frames.last().context("the file is damaged")?.tris.clone()
             } else {
@@ -440,6 +493,43 @@ mod tests {
         assert!(Clip::parse(&clip(1)).unwrap().pose(5.0).1[0][0] == Vec3::ZERO);
         let bytes = clip(3);
         for cut in [0, 7, 12, 25, 60, bytes.len() - 1] {
+            assert!(Clip::parse(&bytes[..cut]).is_err());
+        }
+    }
+
+    /// The same clip the way the add-on writes it now, in steps of a quarter of a metre.
+    fn packed_clip(frames: u32) -> Vec<u8> {
+        use std::io::Write;
+        let mut b = b"SWIRMESH".to_vec();
+        [2, 10f32.to_bits(), frames, 0.25f32.to_bits()].into_iter().for_each(|w| b.extend(w.to_le_bytes()));
+        let block = |v: &[i32]| {
+            let raw: Vec<u8> = (0..4).flat_map(|k| v.iter().map(move |x| x.to_le_bytes()[k])).collect();
+            let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+            e.write_all(&raw).unwrap();
+            let z = e.finish().unwrap();
+            [&(z.len() as u32).to_le_bytes()[..], &z].concat()
+        };
+        for f in 0..frames {
+            b.extend(3u32.to_le_bytes());
+            b.extend(if f == 0 { 1 } else { u32::MAX }.to_le_bytes());
+            if f == 0 {
+                b.extend(block(&[0, 1, 1]));
+                b.extend(block(&[0, 0, 0, 4, 0, 0, -4, 4, 0]));
+            } else {
+                b.extend(block(&[4, 0, 0, 4, 0, 0, 4, 0, 0]));
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn packed_clips_read_the_same() {
+        let (a, bytes) = (Clip::parse(&clip(4)).unwrap(), packed_clip(4));
+        let b = Clip::parse(&bytes).unwrap();
+        for t in [0.0, 0.15, 0.3, 9.0] {
+            assert_eq!(a.pose(t), b.pose(t));
+        }
+        for cut in 0..bytes.len() {
             assert!(Clip::parse(&bytes[..cut]).is_err());
         }
     }

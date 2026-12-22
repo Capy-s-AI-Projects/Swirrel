@@ -68,7 +68,7 @@ impl Out {
 
 /// Zip block as OpenVDB reads it: a length, or minus the length when stored raw.
 fn zip(raw: &[u8]) -> Vec<u8> {
-    let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
     e.write_all(raw).expect("writing to memory");
     let packed = e.finish().expect("writing to memory");
     let (len, body) = if packed.len() < raw.len() { (packed.len() as i64, &packed[..]) } else { (-(raw.len() as i64), raw) };

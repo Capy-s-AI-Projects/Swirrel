@@ -476,6 +476,9 @@ fn plug(g: &Graph, wire: &Wire, t: NodeType) -> Option<String> {
 
 fn add_node(g: &mut Graph, t: NodeType, place: Pos2, wire: Option<Wire>) -> NodeId {
     let id = g.add(t, [place.x, place.y - HEADER * 0.5]);
+    if matches!(t, NodeType::Gas | NodeType::Liquid) {
+        g.set(id, "fit", crate::graph::Value::Bool(true));
+    }
     match wire {
         Some(Wire::From(from)) => {
             if let Some(key) = plug(g, &Wire::From(from), t) {

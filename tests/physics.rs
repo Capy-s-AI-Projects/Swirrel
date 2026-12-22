@@ -232,7 +232,9 @@ fn moving_objects_carry_the_fluid_along() {
     p.graph.set(block, "file", Value::Text(file.display().to_string()));
     assert!(p.graph.connect(block, source, "shape"));
     // The still shape the preset came with is gone, so the box fits the block's whole path.
-    assert!(p.graph.fit_domain(solver, 20, 30.0, &mut MeshCache::default()));
+    let fit = p.graph.fit(20, 30.0, &mut MeshCache::default()).unwrap();
+    assert_eq!(fit.solver, solver);
+    p.graph.apply(&fit);
     let mut run = Run::new(p);
     let smoke = run.to(18);
     let s = run.p.graph.evaluate(17.0 / 30.0, 30.0, &mut run.meshes).unwrap().0;
@@ -286,4 +288,35 @@ fn a_fountain_keeps_running_under_its_own_pool() {
         println!("frame {frame}: the jet reaches {top:.2} of the height");
         assert!(top > 0.6, "{top}");
     }
+}
+
+/// Fire on something twenty metres wide once hung still as a glowing ball.
+#[test]
+fn scale_makes_giants_move_like_small_things() {
+    let smoke = |k: f32| {
+        let mut p = preset("Smoke Column", 32.0);
+        let of = |p: &Project, t| *p.graph.nodes.iter().find(|(_, n)| n.kind == t).unwrap().0;
+        let (emitter, solver) = (of(&p, NodeType::Emitter), of(&p, NodeType::Gas));
+        p.graph.links.retain(|l| l.input != "colliders" && l.input != "forces");
+        let ball = p.graph.add(NodeType::Sphere, [0.0; 2]);
+        p.graph.set(ball, "radius", Value::Float(0.35 * k));
+        p.graph.set(ball, "pos", Value::Vec3([0.0, 0.0, 0.4 * k]));
+        assert!(p.graph.connect(ball, emitter, "shape"));
+        let fit = p.graph.fit(20, 30.0, &mut MeshCache::default()).unwrap();
+        p.graph.apply(&fit);
+        p.graph.set(solver, "scale", Value::Float(fit.scale));
+        // What a scale of `k` does, without the rounding a suggested scale has.
+        if fit.scale != 1.0 {
+            assert!((fit.scale / k - 0.7).abs() < 0.05, "{} for {k}", fit.scale);
+            p.graph.set(solver, "scale", Value::Float(k));
+        }
+        let mut run = Run::new(p);
+        run.to(16)
+    };
+    let (small, big) = (smoke(1.0), smoke(20.0));
+    assert_eq!(small.len(), big.len());
+    let apart: f64 = small.iter().zip(&big).map(|(a, b)| (a[0].to_f64() - b[0].to_f64()).abs()).sum();
+    let share = apart / total(&small, 0);
+    println!("smoke differs by {:.2}%", share * 100.0);
+    assert!(share < 0.02, "{share}");
 }

@@ -3,6 +3,7 @@
 As an add-on it puts a Swirrel tab in the 3D view's sidebar (press N):
   * Send to Swirrel passes the selected objects over, animation included.
   * Bring in simulation adds Swirrel's latest export to the scene.
+  * Match Swirrel's look adds its sun, sky and ground.
 File > Import > Swirrel (.json) opens any other export.
 
 Swirrel also runs it as a script to open an export in a fresh Blender:
@@ -12,7 +13,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 2, 2),
+    "version": (0, 3, 0),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -25,6 +26,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 
 import bpy
 import numpy as np
@@ -74,13 +76,20 @@ def _surface(depsgraph, objects):
     return np.concatenate(points), np.concatenate(triangles)
 
 
+def _pack(whole):
+    """Whole numbers, small ones mostly, as a zip block with matching bytes side by side."""
+    data = zlib.compress(whole.astype("<i4").reshape(-1, 1).view(np.uint8).T.tobytes(), 4)
+    return struct.pack("<I", len(data)) + data
+
+
 def export_objects(context, objects, path):
     """Writes the objects as one moving surface over the scene's frame range. Returns the frames written."""
     scene = context.scene
     frames = range(scene.frame_start, scene.frame_end + 1)
     now, half = scene.frame_current, scene.frame_subframe
     waiting = path + ".saving"
-    first = before = None
+    first = before = last = None
+    step = 0.0
     moves = False
     empty = True
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -88,15 +97,23 @@ def export_objects(context, objects, path):
     window.progress_begin(0, len(frames))
     try:
         with open(waiting, "wb") as f:
-            f.write(b"SWIRMESH" + struct.pack("<IfI", 1, scene.render.fps / scene.render.fps_base, len(frames)))
+            f.write(b"SWIRMESH" + struct.pack("<IfIf", 2, scene.render.fps / scene.render.fps_base, len(frames), 1.0))
             for i, frame in enumerate(frames):
                 scene.frame_set(frame)
                 points, triangles = _surface(context.evaluated_depsgraph_get(), objects)
-                same = before is not None and np.array_equal(before, triangles)
+                if step == 0 and len(points):
+                    # 1/16384 of the object's size, about a tenth of a millimetre for a person.
+                    step = float(max(np.ptp(points, axis=0).max(), 1e-6)) / 16384
+                points = np.round(points.astype(np.float64) / (step or 1)).clip(-2**30, 2**30).astype(np.int32)
+                same = last is not None and len(last) == len(points) and np.array_equal(before, triangles)
                 f.write(struct.pack("<II", len(points), 0xFFFFFFFF if same else len(triangles) // 3))
-                if not same:
-                    f.write(triangles.astype("<u4").tobytes())
-                f.write(points.astype("<f4").tobytes())
+                # Only what changed: since the last frame, or else since the point before.
+                if same:
+                    f.write(_pack(points - last))
+                else:
+                    f.write(_pack(np.diff(triangles, prepend=0)))
+                    f.write(_pack(np.diff(points, axis=0, prepend=np.zeros((1, 3), np.int32))))
+                last = points
                 if first is None:
                     first, end = points, f.tell()
                 moves |= not (same or i == 0) or not np.array_equal(first, points)
@@ -107,6 +124,8 @@ def export_objects(context, objects, path):
                 f.truncate(end)
                 f.seek(16)
                 f.write(struct.pack("<I", 1))
+            f.seek(20)
+            f.write(struct.pack("<f", step or 1))
         if empty:
             raise ValueError("The selected objects have no surface")
         os.replace(waiting, path)
@@ -200,17 +219,35 @@ def gas_material(name, look):
 
 
 def liquid_material(name, look):
+    """Clear at the surface and coloured in the depths, as in Swirrel's viewport."""
     material, tree = _new_material(name)
-    out = tree.nodes.new("ShaderNodeOutputMaterial")
-    surface = tree.nodes.new("ShaderNodeBsdfPrincipled")
-    surface.inputs["Roughness"].default_value = 0.02
-    surface.inputs["IOR"].default_value = look["ior"]
-    surface.inputs["Transmission Weight"].default_value = 1
+    colour = (*look["color"], 1)
+    clear = max(look["clarity"], 0.01)
+
+    def surface(label, target):
+        out = tree.nodes.new("ShaderNodeOutputMaterial")
+        out.target = target
+        water = tree.nodes.new("ShaderNodeBsdfPrincipled")
+        water.label = label
+        water.inputs["Roughness"].default_value = 0.02
+        water.inputs["IOR"].default_value = look["ior"]
+        water.inputs["Transmission Weight"].default_value = 1
+        tree.links.new(water.outputs[0], out.inputs["Surface"])
+        return out, water
+
+    out, _ = surface("Water, Cycles", "CYCLES")
     absorb = tree.nodes.new("ShaderNodeVolumeAbsorption")
-    absorb.inputs["Color"].default_value = (*look["color"], 1)
-    absorb.inputs["Density"].default_value = 2 / max(look["clarity"], 0.01)
-    tree.links.new(surface.outputs[0], out.inputs["Surface"])
+    absorb.inputs["Color"].default_value = colour
+    absorb.inputs["Density"].default_value = 2 / clear
     tree.links.new(absorb.outputs[0], out.inputs["Volume"])
+
+    # EEVEE cannot tell how deep liquid is, so there it gets a hint of colour all over.
+    _, water = surface("Water, EEVEE", "EEVEE")
+    water.inputs["Base Color"].default_value = (*[0.4 + 0.6 * c for c in look["color"]], 1)
+    water.inputs["Emission Color"].default_value = colour
+    water.inputs["Emission Strength"].default_value = 0.01 * (look["sun"] + look["ambient"])
+    if hasattr(material, "use_raytrace_refraction"):
+        material.use_raytrace_refraction = True
     _arrange(tree)
     return material
 
@@ -242,6 +279,7 @@ def import_bake(context, manifest_path, start=None):
     cache = bpy.data.objects.new(info["name"], volume)
     context.collection.objects.link(cache)
 
+    sharpen_eevee(context.scene, info["kind"] == "gas")
     if info["kind"] == "gas":
         volume.materials.append(gas_material(info["name"], info["look"]))
         volume.render.space = "WORLD"
@@ -265,16 +303,21 @@ def import_bake(context, manifest_path, start=None):
     return surface
 
 
-def match_scene(context, manifest_path):
-    """Timing, light and camera to match Swirrel's viewport. Used for a fresh file only."""
+def match_scene(context, manifest_path, fresh=True):
+    """Light and colours to match Swirrel's viewport. A fresh file also takes its camera, timing and Cycles."""
     with open(manifest_path, encoding="utf-8") as f:
         info = json.load(f)
     scene = context.scene
-    fps = info["fps"]
-    scene.render.fps = max(1, round(fps))
-    scene.render.fps_base = scene.render.fps / fps
-    scene.frame_end = scene.frame_start + info["frames"] - 1
-    scene.render.engine = "CYCLES"
+    if fresh:
+        fps = info["fps"]
+        scene.render.fps = max(1, round(fps))
+        scene.render.fps_base = scene.render.fps / fps
+        scene.frame_end = scene.frame_start + info["frames"] - 1
+        scene.render.engine = "CYCLES"
+    # Matching again replaces what the last time added.
+    for name in ("Swirrel sun", "Swirrel ground"):
+        if name in scene.objects:
+            bpy.data.objects.remove(scene.objects[name])
     # Blender's default view turns saturated flames pink.
     try:
         scene.view_settings.view_transform = "Filmic"
@@ -283,6 +326,7 @@ def match_scene(context, manifest_path):
         pass
 
     look = info["look"]
+    scene.view_settings.exposure = math.log2(max(look.get("exposure", 1), 1e-3))
     sun = bpy.data.objects.new("Swirrel sun", bpy.data.lights.new("Swirrel sun", "SUN"))
     sun.data.energy = look["sun"]
     sun.data.angle = 0.03
@@ -290,7 +334,14 @@ def match_scene(context, manifest_path):
     sun.rotation_quaternion = Vector(look["sun_direction"]).to_track_quat("Z", "Y")
     scene.collection.objects.link(sun)
 
-    view = info["camera"]
+    if fresh or scene.camera is None:
+        _camera(scene, info["camera"])
+    scene.world = _sky(look)
+    if look.get("ground") and "domain" in info:
+        scene.collection.objects.link(_ground(look, info["domain"], info["voxel"]))
+
+
+def _camera(scene, view):
     camera = bpy.data.objects.new("Swirrel camera", bpy.data.cameras.new("Swirrel camera"))
     camera.data.sensor_fit = "VERTICAL"
     camera.data.angle_y = view["fov"]
@@ -300,14 +351,79 @@ def match_scene(context, manifest_path):
     scene.collection.objects.link(camera)
     scene.camera = camera
 
+
+def _sky(look):
+    """Soft light from above, and Swirrel's plain backdrop where the camera looks past everything."""
     world = bpy.data.worlds.new("Swirrel sky")
     if world.node_tree is None:
         world.use_nodes = True
-    sky = world.node_tree.nodes.get("Background")
-    level = look["ambient"] * 0.12
-    sky.inputs[0].default_value = (*[max(c, level) for c in look["background"]], 1)
-    sky.inputs[1].default_value = 1
-    scene.world = world
+    tree = world.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new("ShaderNodeOutputWorld")
+    split = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(tree.nodes.new("ShaderNodeTexCoord").outputs["Generated"], split.inputs[0])
+    height = tree.nodes.new("ShaderNodeMapRange")
+    height.interpolation_type = "SMOOTHSTEP"
+    height.inputs["From Min"].default_value = -0.1
+    height.inputs["From Max"].default_value = 0.8
+    tree.links.new(split.outputs[2], height.inputs["Value"])
+    ramp = tree.nodes.new("ShaderNodeValToRGB")
+    ramp.label = "Sky, ground to top"
+    low, high = ramp.color_ramp.elements
+    low.color = (*[c * 1.5 for c in look["background"]], 1)
+    high.color = (*[c * look["ambient"] for c in (0.55, 0.62, 0.7)], 1)
+    tree.links.new(height.outputs[0], ramp.inputs[0])
+    light, plain, mix = (tree.nodes.new(n) for n in ("ShaderNodeBackground", "ShaderNodeBackground", "ShaderNodeMixShader"))
+    tree.links.new(ramp.outputs[0], light.inputs["Color"])
+    plain.label = "Backdrop"
+    plain.inputs["Color"].default_value = (*look["background"], 1)
+    tree.links.new(tree.nodes.new("ShaderNodeLightPath").outputs["Is Camera Ray"], mix.inputs[0])
+    tree.links.new(light.outputs[0], mix.inputs[1])
+    tree.links.new(plain.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], out.inputs["Surface"])
+    _arrange(tree)
+    return world
+
+
+def _ground(look, domain, voxel):
+    """A dark floor that catches light and shadow, and fades into the backdrop."""
+    origin, size = domain["origin"], domain["size"]
+    wide = max(size[0], size[1])
+    r = wide * 4
+    mesh = bpy.data.meshes.new("Swirrel ground")
+    mesh.from_pydata([(-r, -r, 0), (r, -r, 0), (r, r, 0), (-r, r, 0)], [], [(0, 1, 2, 3)])
+    ground = bpy.data.objects.new("Swirrel ground", mesh)
+    # A little below the fluid, so liquid resting on the bottom never fights with it.
+    ground.location = (origin[0] + size[0] / 2, origin[1] + size[1] / 2, origin[2] - voxel / 4)
+    material, tree = _new_material("Swirrel ground")
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    floor = tree.nodes.new("ShaderNodeBsdfDiffuse")
+    floor.inputs["Color"].default_value = (*[c * 1.5 + 0.015 for c in look["background"]], 1)
+    away = tree.nodes.new("ShaderNodeVectorMath")
+    away.operation = "LENGTH"
+    tree.links.new(tree.nodes.new("ShaderNodeTexCoord").outputs["Object"], away.inputs[0])
+    square = _math(tree, "POWER", _math(tree, "DIVIDE", away.outputs["Value"], wide), 2)
+    fade = _math(tree, "EXPONENT", _math(tree, "MULTIPLY", square, -0.25), 0)
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    tree.links.new(fade, mix.inputs[0])
+    tree.links.new(tree.nodes.new("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[1])
+    tree.links.new(floor.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], out.inputs["Surface"])
+    _arrange(tree)
+    mesh.materials.append(material)
+    return ground
+
+
+def sharpen_eevee(scene, gas):
+    """EEVEE starts with volumes too coarse for fire, and with refraction off. Raises what is lower."""
+    eevee = scene.eevee
+    if gas:
+        if int(eevee.volumetric_tile_size) > 2:
+            eevee.volumetric_tile_size = "2"
+        eevee.volumetric_samples = max(eevee.volumetric_samples, 128)
+        eevee.use_volumetric_shadows = True
+    elif hasattr(eevee, "use_raytracing"):
+        eevee.use_raytracing = True
 
 
 def _is_untouched_startup(scene):
@@ -418,6 +534,27 @@ class SWIRREL_OT_fetch(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SWIRREL_OT_match(bpy.types.Operator):
+    """Add the sun, sky and ground of Swirrel's latest export, and use its colours. Your own lights, camera and render engine stay"""
+
+    bl_idname = "swirrel.match"
+    bl_label = "Match Swirrel's look"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return latest_export() is not None
+
+    def execute(self, context):
+        try:
+            match_scene(context, latest_export(), fresh=False)
+        except (OSError, ValueError, KeyError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Added Swirrel's sun, sky and ground")
+        return {"FINISHED"}
+
+
 class SWIRREL_PT_panel(bpy.types.Panel):
     bl_label = "Swirrel"
     bl_space_type = "VIEW_3D"
@@ -428,12 +565,13 @@ class SWIRREL_PT_panel(bpy.types.Panel):
         column = self.layout.column()
         column.operator(SWIRREL_OT_send.bl_idname, icon="EXPORT")
         column.operator(SWIRREL_OT_fetch.bl_idname, icon="IMPORT")
+        column.operator(SWIRREL_OT_match.bl_idname, icon="LIGHT_SUN")
         manifest = latest_export()
         name = os.path.basename(os.path.dirname(manifest)) if manifest else ""
         column.label(text=f"Latest: {name}" if manifest else "Export from Swirrel first")
 
 
-CLASSES = (SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_PT_panel)
+CLASSES = (SWIRREL_OT_import, SWIRREL_OT_send, SWIRREL_OT_fetch, SWIRREL_OT_match, SWIRREL_PT_panel)
 
 
 def _menu(self, context):

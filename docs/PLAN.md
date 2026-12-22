@@ -56,7 +56,12 @@ Export bakes `density`, `temperature`, `flame` and `velocity` (gas) or `surface`
 (liquid) as a VDB sequence, with a script that builds the finished setup: volume, material, timing.
 "Open in Blender" runs it for you.
 
-The add-on writes objects to `.swirmesh` files: topology once, then the points of every frame. Swirrel
+Exports keep only the precision a picture can show: values are rounded so they compress well, liquid is
+exact only around its surface, and velocity is stored on a grid twice as coarse. Cycles renders differ
+from full precision by less than its own noise.
+
+The add-on writes objects to `.swirmesh` files: topology once, then how far the points moved each frame, in
+steps of 1/16384 of the object's size, zipped. Swirrel
 turns each frame into a distance field that also stores how the surface moves, so a running character
 drags the fluid along.
 
