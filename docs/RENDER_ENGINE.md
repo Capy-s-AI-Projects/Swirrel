@@ -47,7 +47,7 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 | Lamps inside the fire are blocked by its own sheets | Light linking leaves the sheets out, in both engines |
 | No 360 degree view from EEVEE | **Works** |
 | No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works, but has to change the user's own viewport settings for a moment and can only show EEVEE. The viewport uses the helper instead |
-| EEVEE without a window on a Mac | To be tested on the Mac in CI |
+| EEVEE without a window on a Mac | Works (tested on the Mac in CI) |
 
 ## Order
 
