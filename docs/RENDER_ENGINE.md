@@ -1,0 +1,58 @@
+# Swirrel as a render engine in Blender: plan
+
+Pick **Swirrel** in Blender's render engine list and press F12. Swirrel draws the fluid from Blender's
+camera, EEVEE or Cycles draws everything else, and the two are combined by depth.
+
+## How a frame is made
+
+Blender gives an add-on no way to call EEVEE from inside another engine. So:
+
+1. **Add-on** (in the user's Blender) writes a copy of the scene and says which fluids are in it.
+2. **Swirrel**, running without a window (`swirrel blender`), reads the fluid's frame and works out the
+   firelight and the shadow it casts.
+3. **Helper**, a second Blender without a window, opens the copy and leaves the fluid out. It adds the
+   firelight and shadows, and renders with EEVEE or Cycles: the picture, a sharper depth picture, a small
+   360 degree view from the fluid, and depth as seen from each lamp.
+4. **Swirrel** draws the fluid into that picture, in linear light. Blender's own colour management,
+   compositor and file output then work as usual.
+
+Both programs stay open between frames, so an animation pays for starting them once. The user's own file
+is never changed.
+
+| Question | Choice | Why |
+|---|---|---|
+| Where the fluid comes from | Our own exports, read back by Swirrel | One file for every engine, any frame at once, old exports work. Simulating again would have to start from frame 1 |
+| Which objects are fluid | Any volume whose file sits beside a `swirrel.json` | Nothing to tag or set up |
+| Smooth edges | Depth at twice the size, fluid averaged over it | A single depth per pixel leaves jagged outlines |
+| Firelight on objects | Lamps placed where the fire is, in the copy | Real light and shadow from either engine |
+| Fluid shadows on objects | A stack of tinted sheets the camera cannot see | EEVEE volumes cast no shadow on objects |
+| Object shadows on smoke | Depth from each lamp | Same in both engines |
+| Seen through water | Bent rays look things up in the picture, then in the 360 degree view | Works with any material |
+
+## Risks, and what the prototypes showed
+
+Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
+
+| Risk | Result |
+|---|---|
+| The other engine's picture cannot be had from inside F12 | **Works**, also from the render thread of a windowed Blender. The scene copy took 0.02 s |
+| The helper is slow to start | Under 1 s, once |
+| EEVEE ignores fluid shadows | **True for volumes.** Tinted sheets work. Cycles matches the tint asked for, EEVEE darkens it to about its power of 1.4, which is corrected |
+| Lamps inside the fire are blocked by its own sheets | Light linking leaves the sheets out, in both engines |
+| No 360 degree view from EEVEE | **Works** |
+| No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works |
+| EEVEE without a window on a Mac | To be tested on the Mac in CI |
+
+## Order
+
+1. Read exports back, checked against what was written
+2. Still images, then animations
+3. Firelight, shadows, objects through water
+4. Live viewport
+
+## Limits of the first version
+
+- Fluid does not appear in mirrors, and is hidden behind glass objects, whose depth counts as solid.
+- No motion blur or depth of field on the fluid itself. Objects keep theirs.
+- Water bends what the camera could see without it. Hidden sides come from the small 360 degree view.
+- Up to seven lamps light a fluid. The strongest are used.
