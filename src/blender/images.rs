@@ -4,12 +4,21 @@ use anyhow::{Context, Result, ensure};
 use exr::prelude as exr;
 use exr::{ReadChannels, ReadLayers};
 use rayon::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Rows run from the top down.
 pub struct Image<T> {
     pub size: [u32; 2],
     pub pixels: Vec<T>,
+}
+
+/// A file as it was at some moment, for not reading it again until it changes.
+pub type Stamp = (PathBuf, SystemTime);
+
+pub fn stamp(path: &Path) -> Result<Stamp> {
+    let time = std::fs::metadata(path).and_then(|m| m.modified());
+    Ok((path.to_path_buf(), time.with_context(|| format!("could not read {}", path.display()))?))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,7 +68,29 @@ impl Passes {
     }
 }
 
+/// Plain floats, as the live view passes them on: width and height, then the pixels from the bottom row up.
+fn read_plain(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
+    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let channels = if kind == Kind::Colour { 4 } else { 1 };
+    ensure!(bytes.len() >= 8, "Blender's picture is incomplete");
+    let (head, body) = bytes.split_at(8);
+    let size: [u32; 2] = bytemuck::pod_read_unaligned(head);
+    let row = size[0] as usize * channels * 4;
+    ensure!(row > 0 && size[1] > 0 && body.len() == row * size[1] as usize, "Blender's picture is incomplete");
+    let mut pixels = Vec::with_capacity(size[0] as usize * size[1] as usize);
+    for row in body.chunks_exact(row).rev() {
+        match kind {
+            Kind::Colour => pixels.extend(row.as_chunks::<16>().0.iter().map(|p| bytemuck::pod_read_unaligned::<[f32; 4]>(p))),
+            Kind::Depth => pixels.extend(row.as_chunks::<4>().0.iter().map(|z| [f32::from_le_bytes(*z), 0.0, 0.0, 0.0])),
+        }
+    }
+    Ok(Image { size, pixels })
+}
+
 pub fn read(path: &Path, kind: Kind) -> Result<Image<[f32; 4]>> {
+    if path.extension().is_some_and(|e| e == "bin") {
+        return read_plain(path, kind);
+    }
     let p = Passes::open(path)?;
     let pixels = match kind {
         Kind::Colour => p.colour()?,
@@ -83,4 +114,25 @@ pub fn write_raw(path: &Path, pixels: &[[f32; 4]], size: [u32; 2]) -> Result<()>
         bytes.extend_from_slice(bytemuck::cast_slice(row));
     }
     std::fs::write(path, bytes).with_context(|| format!("could not write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_pictures_turn_the_right_way_up() {
+        let path = std::env::temp_dir().join(format!("swirrel-plain-{}.bin", std::process::id()));
+        let mut bytes = bytemuck::cast_slice(&[2u32, 3]).to_vec();
+        bytes.extend_from_slice(bytemuck::cast_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        std::fs::write(&path, &bytes).unwrap();
+        let read = read(&path, Kind::Depth).unwrap();
+        assert_eq!(read.size, [2, 3]);
+        assert_eq!(read.pixels.iter().map(|p| p[0]).collect::<Vec<_>>(), [5.0, 6.0, 3.0, 4.0, 1.0, 2.0]);
+        // Cut short, it is an error and not a crash.
+        std::fs::write(&path, &bytes[..20]).unwrap();
+        assert!(super::read(&path, Kind::Depth).is_err());
+        assert!(super::read(&path, Kind::Colour).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 }

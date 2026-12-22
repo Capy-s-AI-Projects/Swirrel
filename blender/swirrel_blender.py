@@ -587,7 +587,7 @@ class SWIRREL_PT_panel(bpy.types.Panel):
 # --- The render engine. Swirrel draws the fluid, and a second Blender without a window draws the rest.
 # --- See docs/RENDER_ENGINE.md in Swirrel's repository.
 
-PROTOCOL = 1
+PROTOCOL = 2
 FINER = 2
 EEVEE = "BLENDER_EEVEE_NEXT" if (4, 2, 0) <= bpy.app.version < (5, 0, 0) else "BLENDER_EEVEE"
 REST = {"EEVEE": EEVEE, "CYCLES": "CYCLES"}
@@ -1018,9 +1018,11 @@ def _on_render_end(scene, *_):
 # --- ones once they are still.
 
 # How large and how fine: the share of the viewport's size, and the most samples.
-STEPS = {"EEVEE": ((0.5, 1), (1, 16)), "CYCLES": ((0.5, 2), (1, 16), (1, 64))}
-# Seconds a picture may take while things move, before its size shrinks.
-QUICK = 0.12
+STEPS = {"EEVEE": ((0.5, 1), (1, 4), (1, 16)), "CYCLES": ((0.5, 2), (1, 16), (1, 64))}
+# The sizes to choose from while things move. Only a few, because EEVEE takes a while to start with each.
+SHARES = (0.2, 0.35, 0.5, 0.7, 1)
+# Seconds a picture should take while things move.
+QUICK = {"EEVEE": 0.05, "CYCLES": 0.12}
 
 
 def _settings(scene):
@@ -1059,6 +1061,7 @@ class View:
             "size": [context.region.width, context.region.height],
             "view": {
                 "matrix": _rows(place), "flat": flat, "ends": ends,
+                "from": _rows(region.view_matrix), "lens": _rows(lens),
                 # Blender counts a camera's shift in widths of its picture.
                 "wide": 1 / lens[0][0],
                 "shift": [-lens[0][3] / 2, -lens[1][3] / 2 * lens[0][0] / lens[1][1]] if flat else
@@ -1084,7 +1087,10 @@ class Live:
         self.views = weakref.WeakSet()
         self.edits = 0
         self.trouble = ""
-        self.share = 0.5
+        self.share = {rest: 2 for rest in REST}
+        self.last_size = None
+        # Set once keeping EEVEE running has failed here.
+        self.plain = False
         self.busy = None
         self.idle_since = None
         self.setting = self.opened = None
@@ -1128,9 +1134,10 @@ class Live:
         elif view.step >= len(steps):
             return False
         share, samples = steps[view.step]
-        size = [max(round(n * (self.share if view.step == 0 else share)), 8) for n in wanted["size"]]
+        size = [max(round(n * (SHARES[self.share[wanted["rest"]]] if view.step == 0 else share)), 8) for n in wanted["size"]]
         job = {
-            "do": "live", "size": size, "samples": samples, "engine": REST[wanted["rest"]], "sharp": view.step > 0,
+            "do": "live", "size": size, "samples": samples, "engine": REST[wanted["rest"]], "sharp": view.step > 0, "last": view.step == len(steps) - 1,
+            "steady": wanted["rest"] == "EEVEE" and not scene.render.film_transparent and not self.plain,
             "folder": os.path.dirname(self.session.path("")), "scene": scene.name, **{k: wanted[k] for k in ("layer", "frame", "subframe", "shown", "view")},
         }
         copy = [wanted[k] for k in ("scene", "rest", "settings", "edits")]
@@ -1165,14 +1172,27 @@ class Live:
             result["pixels"] = (job["size"], np.fromfile(out, np.float32))
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             result["error"] = str(error)
+            helper = self.session.programs.get("helper")
+            result["crashed"] = bool(helper and not helper.alive)
         result["took"] = time.monotonic() - start
 
     def _finish(self, view, job, result):
         if "error" in result:
-            self.trouble, self.opened = result["error"], None
+            self.opened = None
+            if job["steady"] and result["crashed"]:
+                # Once more, the slower and simpler way.
+                self.plain = True
+                if view:
+                    view.made = None
+            else:
+                self.trouble = result["error"]
         elif view:
             if view.step == 0 and "plan" not in job:
-                self.share = min(max(self.share * math.sqrt(QUICK / result["took"]), 0.2), 1)
+                rest = view.made["rest"]
+                if job["size"] == self.last_size:
+                    share, speed = self.share[rest], result["took"] / QUICK[rest]
+                    self.share[rest] = min(max(share + (speed < 0.4) - (speed > 1.3), 0), len(SHARES) - 1)
+                self.last_size = job["size"]
             view.pixels = result["pixels"]
             view.step += 1
         for window in bpy.context.window_manager.windows:
@@ -1291,7 +1311,7 @@ class Helper:
         self.added = []
         self.switches = [(m, m.camera) for m in scene.timeline_markers if m.camera]
         self.see_through, self.raytracing = render.film_transparent, getattr(scene.eevee, "use_raytracing", False)
-        self.bounces = scene.cycles.max_bounces
+        self.bounces, self.shadows = scene.cycles.max_bounces, getattr(scene.eevee, "use_shadows", True)
 
     def render(self, job):
         """A finished frame, in all its parts."""
@@ -1321,16 +1341,28 @@ class Helper:
                 collection.hide_render = False
             self.view = bpy.data.objects.new("Swirrel view", bpy.data.cameras.new("Swirrel view"))
             scene.collection.objects.link(self.view)
+            self.window = None
+            if job["steady"]:
+                try:
+                    self.window = Window(scene)
+                except (AttributeError, RuntimeError, SystemError, IndexError) as error:
+                    print("EEVEE cannot be kept running:", error)
         layer = scene.view_layers[job["layer"]]
         if "plan" in job:
             shown = set(job["shown"])
-            for item in scene.objects:
+            for item in layer.objects:
                 item.hide_render = item.name not in shown
+            if self.window:
+                self.window.show(layer, shown)
             self.stage(job, job["plan"])
+            if self.window:
+                self.window.unlight(self.added)
             self.kept = {}
             if job["plan"]:
                 with self.quickly(layer):
-                    self.kept = self.surroundings(job["plan"], folder)
+                    self.kept = self.surroundings(job["plan"], folder, 2)
+        if self.window:
+            return {**self.window.shoot(job, layer, folder), **self.kept}
         self.look(job["view"])
         made = {"picture": os.path.join(folder, "picture.exr"), **self.kept}
         with self.quickly(layer):
@@ -1340,7 +1372,7 @@ class Helper:
             with _Changed() as change:
                 change(scene.render, film_transparent=self.see_through)
                 change(scene.cycles, samples=job["samples"], use_denoising=True, max_bounces=self.bounces)
-                change(scene.eevee, taa_render_samples=job["samples"], use_raytracing=self.raytracing)
+                change(scene.eevee, taa_render_samples=job["samples"], use_raytracing=self.raytracing, use_shadows=self.shadows)
                 self.shoot(made["picture"], job["size"])
         return {"depth": made["picture"], **made}
 
@@ -1382,7 +1414,7 @@ class Helper:
                 self.flame(flame, sheets)
         return scene.view_layers[job["layer"]]
 
-    def surroundings(self, plan, folder):
+    def surroundings(self, plan, folder, rougher=1):
         """What the fluid needs to know besides the picture: depth from every lamp, and the view all around."""
         scene, view = self.scene, self.scene.camera
         scene.camera = self.camera
@@ -1394,10 +1426,13 @@ class Helper:
                     self.aim(eye, plan["radius"])
                     self.shoot(path, [1024, 512] if eye["lens"] == "round" else [512, 512])
                 made["lamp_depths"].append(path)
-            with self.softly():
+            # Among the fluid's own shadow sheets, shadows take most of the time. Smoke's average hardly needs them.
+            with self.softly(rougher, shadows=plan["liquid"] and rougher == 1):
                 made["around"] = {"file": os.path.join(folder, "around.exr"), "place": list(self.centre)}
                 self.aim({"lens": "round", "place": self.centre, "right": (1, 0, 0), "up": (0, 0, 1), "forward": (0, 1, 0)}, plan["radius"])
-                self.shoot(made["around"]["file"], [512, 256])
+                # Water reflects this view. Smoke only takes its average, for which a tiny one will do.
+                wide = 512 // rougher if plan["liquid"] else 64
+                self.shoot(made["around"]["file"], [wide, wide // 2])
         finally:
             scene.camera = view
         return made
@@ -1426,7 +1461,7 @@ class Helper:
         with _Changed() as change:
             change(scene.render, use_motion_blur=False, film_transparent=True, use_freestyle=False)
             change(cycles, samples=1, use_adaptive_sampling=False, use_denoising=False, max_bounces=0)
-            change(eevee, taa_render_samples=1, use_raytracing=False)
+            change(eevee, taa_render_samples=1, use_raytracing=False, use_shadows=False)
             for setting in dir(layer):
                 if setting.startswith("use_pass_") and isinstance(getattr(layer, setting), bool):
                     change(layer, **{setting: setting in {"use_pass_combined", "use_pass_z"}})
@@ -1435,13 +1470,13 @@ class Helper:
             yield
 
     @contextlib.contextmanager
-    def softly(self):
+    def softly(self, rougher, shadows):
         """Settings for the small view around the fluid, which water reflects."""
         scene = self.scene
         with _Changed() as change:
             change(scene.render, film_transparent=False)
-            change(scene.cycles, samples=8, max_bounces=4, use_denoising=True)
-            change(scene.eevee, taa_render_samples=8)
+            change(scene.cycles, samples=8 // rougher, max_bounces=4, use_denoising=True)
+            change(scene.eevee, taa_render_samples=8 // rougher, use_shadows=shadows and self.shadows)
             if not hasattr(self.camera.data, "panorama_type"):
                 # Older versions of EEVEE cannot look all around.
                 change(scene.render, engine="CYCLES")
@@ -1560,6 +1595,121 @@ class Helper:
             if sum(hit[0] and hit[2].dot(way) > 0 for hit, way in zip(hits, ways)) < 4:
                 return place
         return centre
+
+
+class Window:
+    """EEVEE's own viewport, kept running in the helper, where nobody sees it. A render starts from nothing every
+    time, which takes far longer than the picture itself."""
+
+    # Each size has an EEVEE of its own, with its own memory: colour and depth, while things move and once they are still.
+    MOST = 4
+
+    def __init__(self, scene):
+        import gpu
+        # New in Blender 5. Older versions have no graphics without a window.
+        gpu.init()
+        self.gpu, self.scene = gpu, scene
+        screen = bpy.context.window_manager.windows[0].screen
+        area = next((a for a in screen.areas if a.type == "VIEW_3D"), None)
+        if area is None:
+            area = max(screen.areas, key=lambda a: a.width * a.height)
+            area.type = "VIEW_3D"
+        self.space = space = area.spaces.active
+        self.region = next(r for r in area.regions if r.type == "WINDOW")
+        space.region_3d.view_perspective = "PERSP"
+        space.region_3d.use_clip_planes = False
+        space.overlay.show_overlays = space.show_gizmo = False
+        for setting in dir(space):
+            if setting.startswith("show_object_viewport_"):
+                setattr(space, setting, True)
+        shading = space.shading
+        shading.type = "RENDERED"
+        shading.use_scene_lights_render = shading.use_scene_world_render = True
+        shading.use_compositor = "DISABLED"
+        scene.render.preview_pixel_size = "1"
+        self.screens = collections.OrderedDict()
+        self.depth_of = None
+        # A copy of the view layer without lamps. Depth needs no light, and shadows are slow.
+        self.dark = self.dark_of = None
+        self.shadows, self.pool = scene.eevee.shadow_resolution_scale, scene.eevee.shadow_pool_size
+
+    def show(self, layer, shown):
+        """Shows what the user's viewport shows."""
+        self.depth_of = None
+        if self.dark_of != layer.name:
+            window = bpy.context.window_manager.windows[0]
+            window.view_layer = layer
+            with bpy.context.temp_override(window=window, scene=self.scene, view_layer=layer):
+                bpy.ops.scene.view_layer_add(type="COPY")
+            self.dark, self.dark_of = window.view_layer, layer.name
+            self.dark.use = False
+            window.view_layer = layer
+        for one in (layer, self.dark):
+            self._show(one, shown)
+
+    def _show(self, layer, shown):
+        waiting = [layer.layer_collection]
+        while waiting:
+            part = waiting.pop()
+            waiting.extend(part.children)
+            part.hide_viewport = False
+            if part.collection != self.scene.collection:
+                part.collection.hide_viewport = False
+        for item in layer.objects:
+            if item.name in shown:
+                item.hide_viewport = False
+            item.hide_set(item.name not in shown, view_layer=layer)
+
+    def unlight(self, added):
+        """Leaves the lamps out of the depth, and what only light can see."""
+        self.dark.update()
+        for item in self.dark.objects:
+            if item.type == "LIGHT" or item in added:
+                item.hide_set(True, view_layer=self.dark)
+
+    def shoot(self, job, layer, folder):
+        size, view = job["size"], job["view"]
+        made = {"picture": os.path.join(folder, "picture.bin"), "depth": os.path.join(folder, "depth.bin")}
+        self._save(made["picture"], size, self._draw(layer, size, view, "COMBINED", {
+            "taa_samples": job["samples"], "shadow_pool_size": self.pool,
+            # Every step of the camera needs new shadows. Coarser ones are many times faster.
+            "shadow_resolution_scale": self.shadows * (1 if job["last"] else 0.5),
+        }))
+        finer = [n * FINER for n in size] if job["sharp"] else size
+        if self.depth_of != (finer, view):
+            # How far away each pixel is, from its place in the world. Where there is nothing, that is zero.
+            place = self._draw(self.dark, finer, view, "POSITION", {"taa_samples": 1, "shadow_pool_size": "16"})[..., :3]
+            back = np.array(Matrix(view["matrix"]).inverted(), np.float32)[2]
+            depth = -(place @ back[:3] + back[3])
+            depth[np.abs(place).max(-1) < 1e-3] = 1e10
+            self._save(made["depth"], finer, depth)
+            self.depth_of = finer, view
+        return made
+
+    def _draw(self, layer, size, view, what, settings):
+        wide, high = size
+        key = (what, wide, high)
+        screen = self.screens.pop(key, None)
+        while screen is None and len(self.screens) >= self.MOST:
+            self.screens.popitem(last=False)[1].free()
+        screen = self.screens[key] = screen or self.gpu.types.GPUOffScreen(wide, high, format="RGBA32F")
+        for name, value in settings.items():
+            if getattr(self.scene.eevee, name) != value:
+                setattr(self.scene.eevee, name, value)
+        layer.update()
+        self.space.shading.render_pass = what
+        screen.draw_view3d(
+            self.scene, layer, self.space, self.region, Matrix(view["from"]), Matrix(view["lens"]), do_color_management=False)
+        with screen.bind():
+            pixels = self.gpu.state.active_framebuffer_get().read_color(0, 0, wide, high, 4, 0, "FLOAT")
+        pixels.dimensions = wide * high * 4
+        return np.array(pixels, np.float32).reshape(high, wide, 4)
+
+    def _save(self, path, size, pixels):
+        """Width and height, then plain floats from the bottom row up."""
+        with open(path, "wb") as f:
+            f.write(np.array(size, np.uint32).tobytes())
+            f.write(pixels.astype(np.float32, "C", copy=False).tobytes())
 
 
 class _Changed:

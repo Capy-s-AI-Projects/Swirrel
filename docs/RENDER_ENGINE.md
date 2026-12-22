@@ -20,9 +20,24 @@ Both programs stay open between frames, so an animation pays for starting them o
 is never changed.
 
 **The viewport** works the same way, with a second pair of programs of its own and on a thread of its own, so
-Blender never waits. While things move it asks for small, coarse pictures, as large as can be made in about
-0.12 s, and once they are still for sharp ones. Moving the view needs only a new picture. Moving an object
-needs a new copy of the scene, and a new frame needs new firelight and shadows.
+Blender never waits. While things move it asks for small, coarse pictures, and once they are still for sharp
+ones. Moving the view needs only a new picture. Moving an object needs a new copy of the scene, and a new frame
+needs new firelight and shadows.
+
+With EEVEE, the helper keeps EEVEE's own viewport running where nobody sees it, instead of rendering: a render
+starts from nothing each time, however small it is. Depth comes from a copy of the view layer without lamps, as
+each pixel's place in the world. Shadows are half as fine until the last, sharpest picture. If this does not work
+somewhere, the live view goes back to renders by itself. It always does for a transparent film, and in Blender 4.
+
+Measured on a computer without a graphics card, a 420x280 view of a campfire:
+
+| | With renders | With EEVEE kept running |
+|---|---|---|
+| Moving the view | 1.15 s | 0.09 s |
+| A new frame | 39 s | 2.0 s |
+| First picture | 40 s | 7.4 s |
+
+The sharp pictures are the same to within 0.0003.
 
 | Question | Choice | Why |
 |---|---|---|
@@ -46,7 +61,7 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 | Firelight only roughly right | Compared with a fire Cycles simulates fully: about 0.9 times as bright, in nearly the same colour. EEVEE matches Cycles without bounced light exactly |
 | Lamps inside the fire are blocked by its own sheets | Light linking leaves the sheets out, in both engines |
 | No 360 degree view from EEVEE | **Works** |
-| No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works, but has to change the user's own viewport settings for a moment and can only show EEVEE. The viewport uses the helper instead |
+| No live EEVEE picture for the viewport | Asking for one while the viewport draws **crashes Blender**. Asking between redraws works, but has to change the user's own viewport settings for a moment and can only show EEVEE. The viewport uses the helper instead, where EEVEE's viewport **works** without a window |
 | EEVEE without a window on a Mac | Works (tested on the Mac in CI) |
 
 ## Order
@@ -63,4 +78,5 @@ Tested in Blender 5.3.1, as `bpy` and as the full program with a window.
 - Water bends what the camera could see without it. Hidden sides come from the small 360 degree view.
 - Up to seven lamps light a fluid. The strongest are used.
 - EEVEE does not bounce light between surfaces, so firelight looks dimmer there than in Cycles.
+- In the viewport, water reflects its surroundings without their shadows.
 - The viewport shows a mesh being edited once Edit Mode is left.

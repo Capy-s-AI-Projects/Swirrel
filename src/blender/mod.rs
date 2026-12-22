@@ -16,10 +16,11 @@ use glam::{DMat4, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Goes up when the add-on and Swirrel would no longer understand each other.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -153,13 +154,15 @@ struct Service {
     painter: paint::Painter,
     fluids: Vec<Fluid>,
     lamps: Vec<(Lamp, Option<Eye>)>,
+    /// The surroundings, which stay the same while only the camera moves.
+    seen: Vec<(images::Stamp, Arc<images::Image<[f32; 4]>>)>,
 }
 
 /// Answers until the add-on closes the pipe.
 pub fn serve() -> Result<()> {
     let gpu = Gpu::headless()?;
     let painter = paint::Painter::new(&gpu);
-    let mut service = Service { gpu, painter, fluids: vec![], lamps: vec![] };
+    let mut service = Service { gpu, painter, fluids: vec![], lamps: vec![], seen: vec![] };
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -193,6 +196,7 @@ impl Service {
             let fluid = match same {
                 Some(mut f) => {
                     f.spec = spec;
+                    f.lit = None;
                     f
                 }
                 None => Fluid::open(&self.gpu, spec)?,
@@ -212,19 +216,35 @@ impl Service {
             "fire": fire,
             "sheets": sheets,
             "lamp_eyes": self.lamps.iter().map(|(_, eye)| eye).collect::<Vec<_>>(),
+            "liquid": self.fluids.iter().any(|f| f.spec.liquid),
             "centre": centre,
             "radius": radius,
         }))
     }
 
+    /// Reads a file of the surroundings, or takes it from last time if it has not changed.
+    fn see(&mut self, path: &Path, read: impl Fn(&Path) -> Result<images::Image<[f32; 4]>>) -> Result<Arc<images::Image<[f32; 4]>>> {
+        let stamp = images::stamp(path)?;
+        if let Some((_, image)) = self.seen.iter().find(|s| s.0 == stamp) {
+            return Ok(image.clone());
+        }
+        let image = Arc::new(read(path)?);
+        self.seen.retain(|s| s.0.0 != stamp.0);
+        self.seen.push((stamp, image.clone()));
+        for f in &mut self.fluids {
+            f.lit = None;
+        }
+        Ok(image)
+    }
+
     fn draw(&mut self, d: Draw) -> Result<()> {
         let picture = images::read(&d.picture, images::Kind::Colour)?;
         let depth = images::read(&d.depth, images::Kind::Depth)?;
-        let around = d.around.as_ref().map(|a| images::read_around(&a.file)).transpose()?;
+        let around = d.around.as_ref().map(|a| self.see(&a.file, images::read_around)).transpose()?;
         let lamp_depths = d
             .lamp_depths
             .iter()
-            .map(|p| p.as_ref().map(|p| images::read(p, images::Kind::Depth)).transpose())
+            .map(|p| p.as_ref().map(|p| self.see(p, |p| images::read(p, images::Kind::Depth))).transpose())
             .collect::<Result<Vec<_>>>()?;
         let scene = paint::Scene {
             camera: d.camera,

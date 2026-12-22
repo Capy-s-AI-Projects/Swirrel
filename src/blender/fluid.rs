@@ -3,6 +3,7 @@
 use super::FluidSpec;
 use crate::export::vdb;
 use crate::gpu::{Dims, Gpu, Volume};
+use crate::render::Lighting;
 use crate::scene::SimUniform;
 use crate::sim::{liquid::DETAIL, upload};
 use anyhow::{Context, Result, bail};
@@ -21,6 +22,8 @@ pub struct Fluid {
     pub occupancy: Volume,
     /// The same field for the CPU. Gas: density, temperature, nothing, flame. Liquid: fill, last.
     pub values: Vec<[f32; 4]>,
+    /// The light in it, and more of it for the other lamps, until something but the camera changes.
+    pub lit: Option<(Lighting, Volume)>,
 }
 
 fn changed(spec: &FluidSpec) -> Option<SystemTime> {
@@ -75,7 +78,7 @@ impl Fluid {
         let occupancy = gpu.volume("blocks", tiles);
         upload(gpu, &occupancy, &busy(&values, fine, tiles), 0);
         let uniform = gpu.uniform("grid", &SimUniform::grid(dims, origin, spec.voxel));
-        Ok(Self { spec, changed, dims, origin, uniform, field, occupancy, values })
+        Ok(Self { spec, changed, dims, origin, uniform, field, occupancy, values, lit: None })
     }
 
     pub fn size(&self) -> Vec3 {

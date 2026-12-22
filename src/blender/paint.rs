@@ -9,6 +9,7 @@ use crate::render::Lighting;
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DMat4, DVec3, Vec3, Vec4};
+use std::sync::Arc;
 
 /// Depths beyond this are open sky.
 const NOTHING: f32 = 1e6;
@@ -74,9 +75,9 @@ pub struct Scene<'a> {
     pub camera: Eye,
     pub picture: Image<[f32; 4]>,
     pub depth: Image<[f32; 4]>,
-    pub around: Option<(Image<[f32; 4]>, DVec3)>,
+    pub around: Option<(Arc<Image<[f32; 4]>>, DVec3)>,
     pub lamps: &'a [(Lamp, Option<Eye>)],
-    pub lamp_depths: Vec<Option<Image<[f32; 4]>>>,
+    pub lamp_depths: Vec<Option<Arc<Image<[f32; 4]>>>>,
     pub frame: u32,
 }
 
@@ -202,7 +203,7 @@ impl Painter {
         let textures = gpu.checked(|| self.upload(gpu, scene))?;
         let mut pictures = textures.pictures.iter().cycle();
         let (mut from, mut to) = (pictures.next().unwrap(), pictures.next().unwrap());
-        for f in fluids.iter() {
+        for f in fluids.iter_mut() {
             gpu.checked(|| self.paint_one(gpu, f, scene, finer, &textures, from, to))?;
             std::mem::swap(&mut from, &mut to);
         }
@@ -301,12 +302,18 @@ impl Painter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_one(&self, gpu: &Gpu, f: &Fluid, scene: &Scene, finer: u32, t: &Textures, from: &Flat, to: &Flat) {
+    fn paint_one(&self, gpu: &Gpu, f: &mut Fluid, scene: &Scene, finer: u32, t: &Textures, from: &Flat, to: &Flat) {
         let mut view = self.view(f, scene, finer, t.maps);
         let size = scene.picture.size;
         gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
-        let l = Lighting::new(gpu, f.dims);
-        let more = gpu.volume("more light", l.light.dims);
+        // The light in the fluid is the same from wherever it is seen.
+        let lit = f.lit.is_some();
+        let kept = f.lit.take().unwrap_or_else(|| {
+            let l = Lighting::new(gpu, f.dims);
+            let more = gpu.volume("more light", l.light.dims);
+            (l, more)
+        });
+        let (l, more) = &kept;
         let grid = || (0, f.uniform.as_entire_binding());
         let clamped = || (3, wgpu::BindingResource::Sampler(&self.clamped));
         let eye = || (5, self.view.as_entire_binding());
@@ -314,7 +321,7 @@ impl Painter {
         let busy = || (7, f.occupancy.res());
         let lamps = || (15, t.lamps.res());
         let g = [4; 3];
-        if !f.spec.liquid {
+        if !f.spec.liquid && !lit {
             let mut enc = gpu.encoder();
             {
                 let mut p = enc.begin_compute_pass(&Default::default());
@@ -349,6 +356,7 @@ impl Painter {
                 gpu.submit(enc);
             }
         }
+        f.lit = Some(kept);
     }
 }
 
