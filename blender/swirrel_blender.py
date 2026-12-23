@@ -13,7 +13,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 4, 1),
+    "version": (0, 4, 2),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -72,8 +72,19 @@ def separate_shapes(objects):
         while top.parent:
             top = top.parent
         groups.setdefault(top.name, []).append(item)
-    # Swirrel takes four at once.
-    return list(groups.values()) if len(groups) <= 4 else [objects]
+    groups = list(groups.values())
+    # Swirrel takes four at once. More are most likely loose parts of one thing, perhaps on a floor.
+    if len(groups) <= 4:
+        return groups
+    floors = [g for g in groups if len(g) == 1 and _is_floor(g[0], objects)][:3]
+    rest = [o for g in groups if g not in floors for o in g]
+    return ([rest] if rest else []) + floors
+
+
+def _is_floor(item, objects):
+    """Flat, and the widest thing there."""
+    size = item.dimensions
+    return min(size) < max(size) * 0.05 and max(size) >= max(max(o.dimensions) for o in objects)
 
 
 def _surface(depsgraph, objects):

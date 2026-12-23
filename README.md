@@ -68,8 +68,8 @@ The orange bar under the timeline marks frames that are ready to scrub and repla
 
 **From Blender:** select an object, or a rigged character, and press **Send to Swirrel**. It arrives with
 its animation, as a node to connect to an emitter or a collider, and its movement pushes the fluid.
-Send it again after changing it and Swirrel updates. Select several and each arrives as its own node, up to
-four, while a rig and its parts stay together. Once connected, the domain sizes itself around the
+Send it again after changing it and Swirrel updates. Select several and each arrives as its own node, while
+a rig and its parts stay together. More than four are joined into one, apart from the floor. Once connected, the domain sizes itself around the
 object for its whole path. **Fit to shapes** on the solver keeps it that way. Objects over a metre
 wide, or tiny ones, also get a **Scale**, so the fluid moves well at their size. Set it to 1 for true to life.
 
