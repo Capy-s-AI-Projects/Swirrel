@@ -68,9 +68,10 @@ The orange bar under the timeline marks frames that are ready to scrub and repla
 
 **From Blender:** select an object, or a rigged character, and press **Send to Swirrel**. It arrives with
 its animation, as a node to connect to an emitter or a collider, and its movement pushes the fluid.
-Send it again after changing it and Swirrel updates. Once connected, the domain sizes itself around the
-object for its whole path. **Fit to shapes** on the solver keeps it that way. Objects far bigger or
-smaller than people also get a **Scale**, so the fluid moves well at their size. Set it to 1 for true to life.
+Send it again after changing it and Swirrel updates. Select several and each arrives as its own node, up to
+four, while a rig and its parts stay together. Once connected, the domain sizes itself around the
+object for its whole path. **Fit to shapes** on the solver keeps it that way. Objects over a metre
+wide, or tiny ones, also get a **Scale**, so the fluid moves well at their size. Set it to 1 for true to life.
 
 **To Blender:** **Export > Blender** simulates every frame, more carefully than the live preview, into an
 OpenVDB sequence. **Export and open** starts Blender with the volume or liquid surface, material,

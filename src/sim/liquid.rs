@@ -51,6 +51,9 @@ enum Size {
 
 use std::slice::from_ref as one;
 
+/// The most particles that are added to the limit for liquid that is there from the start.
+const ROOM_TO_START: u64 = 8_000_000;
+
 impl Liquid {
     pub fn new(gpu: &Gpu, shared: &Shared, scene: &Scene, params: LiquidParams) -> Self {
         let dims = scene.domain.dims();
@@ -60,7 +63,10 @@ impl Liquid {
         let limit = gpu.device.limits().max_storage_buffer_binding_size;
         // A completely full grid needs 8 particles a cell, plus some slack for uneven packing.
         let most = (cells(dims) * 10).min(limit / PARTICLE_BYTES).min(16_000_000);
-        let capacity = (params.max_particles as u64).clamp(1024, most) as u32;
+        // Whatever the liquid starts as must fit, or it appears in slices.
+        let start: f32 = scene.emitters.iter().filter(|e| e.on).map(|e| e.shape.volume()).sum();
+        let start = (start / scene.domain.voxel().powi(3) * 10.0) as u64;
+        let capacity = (params.max_particles as u64).max(start.min(ROOM_TO_START)).clamp(1024, most) as u32;
 
         let m = gpu
             .module("liquid", &[include_str!("../shaders/common.wgsl"), include_str!("../shaders/liquid.wgsl")]);

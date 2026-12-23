@@ -81,6 +81,30 @@ pub struct Shape {
     pub mesh: Option<Arc<crate::mesh::MeshField>>,
 }
 
+impl Shape {
+    /// Its size without the empty margin around a mesh.
+    pub fn solid_size(&self) -> Vec3 {
+        if self.mesh.is_some() { self.size / crate::mesh::PAD } else { self.size }
+    }
+
+    /// Roughly how much it holds, in cubic metres. Never too little.
+    pub fn volume(&self) -> f32 {
+        self.size.element_product() * self.mesh.as_ref().map_or(1.0, |m| m.filled())
+    }
+
+    /// Whether all of `other` is buried in this mesh.
+    pub fn buries(&self, other: &Shape) -> bool {
+        let Some(mesh) = &self.mesh else { return false };
+        let (from, to) = (turned(other.rot), turned(self.rot).transpose());
+        let half = other.solid_size() * 0.5;
+        (0..9).all(|i| {
+            let sign = |bit: i32| if i & bit == 0 { 1.0 } else { -1.0 };
+            let corner = if i == 8 { Vec3::ZERO } else { half * Vec3::new(sign(1), sign(2), sign(4)) };
+            mesh.inside(to * (other.pos + from * corner - self.pos) / self.size + 0.5)
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Emitter {
     pub shape: Shape,

@@ -28,7 +28,7 @@ pub fn show(ui: &mut Ui, g: &mut Graph, id: NodeId, issues: &[Issue], at: Moment
             let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, theme::socket(s));
         }
-        ui.heading(spec.title);
+        ui.heading(g.nodes[&id].title());
     });
     ui.label(RichText::new(spec.tip).small().color(theme::MUTED));
     for i in issues.iter().filter(|i| i.node == Some(id)) {
@@ -229,7 +229,7 @@ fn driven(ui: &mut Ui, g: &Graph, id: NodeId, key: &str, unit: &str, at: Moment,
     let text = format!("{:.3} {unit}", g.output_number(from, at));
     ui.add_enabled_ui(false, |ui| ui.add_sized([width, 22.0], egui::Button::new(text)))
         .response
-        .on_disabled_hover_text(format!("Set by {}", g.nodes[&from].kind.spec().title));
+        .on_disabled_hover_text(format!("Set by {}", g.nodes[&from].title()));
     true
 }
 

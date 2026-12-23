@@ -170,6 +170,24 @@ fn crossings(tris: &[Tri], lo: Vec3, cell: Vec3, axis: usize) -> Vec<i16> {
 }
 
 impl MeshField {
+    /// Whether a point is inside the mesh. The box runs from 0 to 1. Always no if only the box is known,
+    /// as while fitting the domain.
+    pub fn inside(&self, at: Vec3) -> bool {
+        if self.field.is_empty() || at.min_element() < 0.0 || at.max_element() >= 1.0 {
+            return false;
+        }
+        let [x, y, z] = (at * N as f32).to_array().map(|v| v as usize);
+        self.field[x + N * (y + N * z)][0] < 0.0
+    }
+
+    /// How much of the box is inside the mesh, from 0 to 1.
+    pub fn filled(&self) -> f32 {
+        if self.field.is_empty() {
+            return 1.0;
+        }
+        self.field.iter().filter(|c| c[0] < 0.0).count() as f32 / self.field.len() as f32
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let tris = parse_obj(&std::fs::read_to_string(path)?)?;
         let still = vec![[Vec3::ZERO; 3]; tris.len()];
@@ -385,6 +403,12 @@ impl Clip {
             frames.push(Pose { verts, tris });
         }
         Ok(Self { fps, frames })
+    }
+
+    /// The box around every frame.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        let all = self.frames.iter().flat_map(|f| &f.verts);
+        all.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
     }
 
     pub fn frames(&self) -> u32 {

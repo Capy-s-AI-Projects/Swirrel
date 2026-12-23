@@ -87,6 +87,11 @@ fn output_pos(n: &Node) -> Pos2 {
     pos2(n.pos[0] + WIDTH, n.pos[1] + HEADER * 0.5)
 }
 
+/// Keeps a long object name inside its node.
+fn short(name: String) -> String {
+    if name.chars().count() <= 16 { name } else { name.chars().take(15).chain(['…']).collect() }
+}
+
 impl GraphView {
     /// Shows the whole graph on the next frame.
     pub fn fit(&mut self) {
@@ -308,7 +313,6 @@ impl GraphView {
 
     fn draw_node(&self, painter: &Painter, n: &Node, r: Rect, hit: &egui::Response, issue: bool, selected: bool) {
         let z = self.zoom;
-        let spec = n.kind.spec();
         painter.rect_filled(r, 6.0 * z, theme::NODE);
         let edge = if selected {
             Stroke::new(1.5, theme::ACCENT)
@@ -318,7 +322,7 @@ impl GraphView {
             Stroke::new(1.0, theme::LINE)
         };
         painter.rect_stroke(r, 6.0 * z, edge, StrokeKind::Inside);
-        painter.text(r.min + vec2(12.0, HEADER * 0.5) * z, Align2::LEFT_CENTER, spec.title, theme::medium(12.5 * z), theme::TEXT);
+        painter.text(r.min + vec2(12.0, HEADER * 0.5) * z, Align2::LEFT_CENTER, short(n.title()), theme::medium(12.5 * z), theme::TEXT);
         if !n.keys.is_empty() {
             diamond(painter, pos2(r.right() - (if issue { 34.0 } else { 18.0 }) * z, r.top() + HEADER * 0.5 * z), 4.5 * z, theme::PICKED, true);
         }

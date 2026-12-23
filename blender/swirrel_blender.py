@@ -13,7 +13,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 4, 0),
+    "version": (0, 4, 1),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -62,6 +62,18 @@ def solid_objects(objects):
             found[item.name] = item
             todo.extend(item.children)
     return [o for o in found.values() if o.type in SOLID and not o.hide_get()]
+
+
+def separate_shapes(objects):
+    """Groups objects that belong together, such as a rig and its body. Everything else goes on its own."""
+    groups = {}
+    for item in objects:
+        top = item
+        while top.parent:
+            top = top.parent
+        groups.setdefault(top.name, []).append(item)
+    # Swirrel takes four at once.
+    return list(groups.values()) if len(groups) <= 4 else [objects]
 
 
 def _surface(depsgraph, objects):
@@ -467,7 +479,7 @@ class SWIRREL_OT_import(bpy.types.Operator):
 
 
 class SWIRREL_OT_send(bpy.types.Operator):
-    """Send the selected objects to Swirrel as one shape, animation included. Sending again updates it there"""
+    """Send the selected objects to Swirrel, animation included. Sending again updates them there"""
 
     bl_idname = "swirrel.send"
     bl_label = "Send to Swirrel"
@@ -482,13 +494,18 @@ class SWIRREL_OT_send(bpy.types.Operator):
             self.report({"ERROR"}, "Select an object with a surface, or its rig")
             return {"CANCELLED"}
         lead = context.active_object if context.active_object in context.selected_objects else objects[0]
-        path = os.path.join(INBOX, bpy.path.clean_name(lead.name) + ".swirmesh")
+        mine = solid_objects([lead])
+        names, frames = [], 1
         try:
-            frames = export_objects(context, objects, path)
+            for group in separate_shapes(objects):
+                name = lead.name if any(o in group for o in mine) else group[0].name
+                path = os.path.join(INBOX, bpy.path.clean_name(name) + ".swirmesh")
+                frames = max(frames, export_objects(context, group, path))
+                names.append(name)
         except (OSError, ValueError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Sent {lead.name} to Swirrel" + (f", {frames} frames" if frames > 1 else ""))
+        self.report({"INFO"}, f"Sent {', '.join(names)} to Swirrel" + (f", {frames} frames" if frames > 1 else ""))
         if sys.platform == "darwin":
             subprocess.Popen(["open", "-b", "io.github.capy-s-ai-projects.swirrel"], stderr=subprocess.DEVNULL)
         return {"FINISHED"}

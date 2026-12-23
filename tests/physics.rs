@@ -164,6 +164,21 @@ fn liquid_keeps_its_volume_and_settles_level() {
     assert!(rough < 1.0, "the surface is not level: {rough:.2} cells");
 }
 
+/// A default cube of water used to run out of particles, and appeared in slices.
+#[test]
+fn a_big_block_of_water_fills_completely() {
+    let count = |limit: f32| {
+        let mut p = preset("dam-break", 48.0);
+        set(&mut p, |k| k == NodeType::Liquid, "max_particles", Value::Float(limit));
+        let mut run = Run::new(p);
+        run.to(1);
+        run.r.stats.count
+    };
+    let (tight, roomy) = (count(0.02), count(2.0));
+    assert!(roomy > 50_000, "{roomy}");
+    assert_eq!(tight, roomy);
+}
+
 #[test]
 fn reset_repeats_the_same_run() {
     for name in ["Campfire", "Dam Break"] {

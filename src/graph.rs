@@ -300,7 +300,7 @@ impl NodeType {
                         float("splash", "Splash", 0.9, 0.0, 1.0, "", "Low is calm and thick, high is lively"),
                         float("viscosity", "Thickness", 0.0, 0.0, 60.0, "", "Water is 0, honey is around 30"),
                         int("smoothing", "Surface smoothing", 2.0, 1.0, 8.0, "Higher hides ripples and small drops"),
-                        float("max_particles", "Particle limit", 2.0, 0.05, 16.0, "M", "Millions of particles to reserve memory for"),
+                        float("max_particles", "Particle limit", 2.0, 0.05, 16.0, "M", "Millions of particles to reserve memory for. Goes up by itself if the liquid needs more to start with"),
                         int("quality", "Solver passes", 2.0, 1.0, 6.0, "Raise if liquid squashes or bounces"),
                     ],
                 ].concat(),
@@ -373,6 +373,18 @@ impl Clone for Param {
 }
 
 pub type NodeId = u32;
+
+impl Node {
+    /// What to call it: the file it stands for, if any, or else its kind.
+    pub fn title(&self) -> String {
+        match self.values.get("file") {
+            Some(Value::Text(path)) if !path.is_empty() => {
+                std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_default()
+            }
+            _ => self.kind.spec().title.to_string(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -487,9 +499,9 @@ pub struct Fit {
 }
 
 /// Fire on a skyscraper would barely seem to move, and on a coin it would be gone in a blink. Anything
-/// from the size of a hand to a car is left true to life, the rest moves as if it were a metre wide.
+/// from the size of a hand to a metre is left true to life, the rest moves as if it were a metre wide.
 fn natural_scale(widest: f32) -> f32 {
-    if (0.15..=5.0).contains(&widest) {
+    if (0.15..=1.0).contains(&widest) {
         return 1.0;
     }
     let unit = 10f32.powf(widest.log10().floor() - 1.0);
@@ -540,26 +552,31 @@ impl Graph {
         let none = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let join = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
         let (mut sources, mut widest) = (none, 0f32);
-        let mut colliders: Vec<((Vec3, Vec3), f32)> = vec![];
+        let mut colliders: Vec<((Vec3, Vec3), Vec3)> = vec![];
         for i in 0..24 {
             let frame = 1 + (last - 1) * i / 23;
             let (s, _) = self.evaluate(Moment::frame(frame, fps).time, fps, meshes).ok()?;
             let bounds = |s: &Shape| {
                 let m = turned(s.rot);
-                let half = (m.x_axis.abs() * s.size.x + m.y_axis.abs() * s.size.y + m.z_axis.abs() * s.size.z) * 0.5;
+                let size = s.solid_size();
+                let half = (m.x_axis.abs() * size.x + m.y_axis.abs() * size.y + m.z_axis.abs() * size.z) * 0.5;
                 (s.pos - half, s.pos + half)
             };
             for e in &s.emitters {
                 sources = join(sources, bounds(&e.shape));
-                widest = widest.max(e.shape.size.max_element());
+                widest = widest.max(e.shape.solid_size().max_element());
             }
-            colliders.extend(s.colliders.iter().map(|c| (bounds(c), c.size.max_element())));
+            colliders.extend(s.colliders.iter().map(|c| (bounds(c), c.solid_size())));
         }
-        // A floor or a room can be far bigger than the action, and must not stretch the box to its size.
-        let most = if widest > 0.0 { widest.max((sources.1 - sources.0).max_element()) * 3.0 } else { f32::INFINITY };
-        let (lo, hi) = colliders.iter().filter(|c| c.1 <= most).fold(sources, |a, c| join(a, c.0));
+        // A floor or a building can be far bigger than the action, and must not stretch the box to its size.
+        let action = if widest > 0.0 { widest.max((sources.1 - sources.0).max_element()) } else { f32::INFINITY };
+        let matters = |size: Vec3| {
+            let flat = size.min_element() < size.max_element() * 0.1;
+            size.max_element() <= action * if flat { 3.0 } else { 10.0 }
+        };
+        let (lo, hi) = colliders.iter().filter(|c| matters(c.1)).fold(sources, |a, c| join(a, c.0));
         if widest == 0.0 {
-            widest = colliders.iter().map(|c| c.1).fold(0.0, f32::max);
+            widest = colliders.iter().map(|c| c.1.max_element()).fold(0.0, f32::max);
         }
         if !lo.is_finite() || !hi.is_finite() || widest <= 0.0 {
             return None;
@@ -1078,14 +1095,21 @@ impl Eval<'_> {
             self.warn(solver, "Connect a source, or nothing will appear");
         }
         let grow = |e: Emitter| Emitter { vel: e.vel * k, noise_scale: e.noise_scale * k, ..e };
-        let emitters = sources.into_iter().filter_map(|id| self.source(id, liquid).map(grow)).collect();
+        let emitters: Vec<(NodeId, Emitter)> =
+            sources.into_iter().filter_map(|id| Some((id, grow(self.source(id, liquid)?)))).collect();
         let grow = |f: Force| match f.kind {
             // Wind is a speed in `dir`, reached at a rate per second.
             ForceKind::Wind => Force { dir: f.dir * k, ..f },
             _ => Force { strength: f.strength * k, scale: f.scale * k, ..f },
         };
         let forces = forces.into_iter().filter_map(|id| self.force(id).map(grow)).collect();
-        let colliders = colliders.into_iter().filter_map(|id| self.shape(id)).collect();
+        let colliders: Vec<Shape> = colliders.into_iter().filter_map(|id| self.shape(id)).collect();
+        for (id, e) in &emitters {
+            if colliders.iter().any(|c| c.buries(&e.shape)) {
+                self.warn(*id, "This is inside a solid object, so nothing can get out. Move it, or use the object as its shape");
+            }
+        }
+        let emitters = emitters.into_iter().map(|e| e.1).collect();
 
         let d = Look::default();
         let l = |k, other| if liquid == liquid_look && self.g.nodes[&look].kind.spec().params.iter().any(|p| p.key == k) { self.f(look, k) } else { other };
@@ -1146,6 +1170,54 @@ mod tests {
         assert!(log.size[0] > alone.size[0] && log.size[0] < 3.0, "{:?}", log.size);
         assert_eq!((alone.scale, natural_scale(43.7)), (1.0, 44.0));
         assert!((natural_scale(0.02) - 0.02).abs() < 1e-6);
+    }
+
+    /// Blender's default cube, as an object file.
+    fn cube(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!("swirrel-{}-{name}.obj", std::process::id()));
+        let mut text = String::new();
+        for i in 0..8 {
+            let s = |bit| if i & bit == 0 { -1 } else { 1 };
+            // OBJ has Y up.
+            text += &format!("v {} {} {}\n", s(1), s(2), s(4));
+        }
+        text += "f 1 3 4 2\nf 5 6 8 7\nf 1 2 6 5\nf 3 7 8 4\nf 1 5 7 3\nf 2 4 8 6\n";
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    }
+
+    #[test]
+    fn the_default_cube_fits_a_small_fire() {
+        let file = cube("fit");
+        let mut meshes = MeshCache::default();
+        let mut g = crate::presets::load("Campfire").unwrap().graph;
+        let solver = g.solver().unwrap();
+        let mesh = g.add(NodeType::Mesh, [0.0; 2]);
+        g.set(mesh, "file", Value::Text(file.clone()));
+        g.set(mesh, "scale", Value::Float(2.0));
+        let before = g.clone();
+        assert!(g.connect(mesh, solver, "colliders"));
+        // This only knows meshes by name, not by shape.
+        assert_eq!(before.first_change(&g, 30.0, 60), Some(1));
+        let fit = g.fit(60, 30.0, &mut meshes).unwrap();
+        assert!(fit.size.iter().all(|s| *s > 2.0), "{:?}", fit.size);
+        // The fire starts in the middle of the cube, so say why there is none to see.
+        let buried = |g: &Graph, m: &mut MeshCache| g.evaluate(0.0, 30.0, m).unwrap().1.iter().any(|i| i.text.contains("inside a solid"));
+        assert!(buried(&g, &mut meshes));
+        g.set(mesh, "pos", Value::Vec3([3.0, 0.0, 0.0]));
+        assert!(!buried(&g, &mut meshes));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn scale_grows_without_jumps() {
+        let mut last = natural_scale(0.9);
+        for i in 1..200 {
+            let now = natural_scale(0.9 * 1.03f32.powi(i));
+            assert!(now >= last && now < last * 1.12, "{last} to {now}");
+            last = now;
+        }
+        assert_eq!(natural_scale(2.0), 2.0);
     }
 
     #[test]

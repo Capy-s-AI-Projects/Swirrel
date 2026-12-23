@@ -644,12 +644,35 @@ impl App {
             return self.say(format!("{name} updated from Blender"));
         }
         self.add_model(NodeType::BlenderObject, file);
+        self.show_models();
         let mut text = format!("{name} arrived from Blender. Connect it to a source or a collider");
         if clip.frames() > 1 && (clip.frames(), clip.fps) != (self.project.frames, self.project.fps) {
             (self.project.frames, self.project.fps) = (clip.frames(), clip.fps);
             text += &format!(". The timeline now matches Blender: {} frames at {} fps", clip.frames(), clip.fps);
         }
         self.say(text);
+    }
+
+    /// Steps back until objects from Blender are in view with the domain. The default cube would
+    /// otherwise surround the camera. Floors run out of view anyway.
+    fn show_models(&mut self) {
+        let Some(solver) = self.project.graph.solver() else { return };
+        let of = |key| if let Value::Vec3(v) = self.project.graph.value(solver, key) { v.into() } else { glam::Vec3::ONE };
+        let (base, size): (glam::Vec3, glam::Vec3) = (of("base"), of("size"));
+        let (low, high) = (base - size * glam::vec3(0.5, 0.5, 0.0), base + size * glam::vec3(0.5, 0.5, 1.0));
+        let (mut lo, mut hi) = (low, high);
+        for n in self.project.graph.nodes.values().filter(|n| n.kind == NodeType::BlenderObject) {
+            let Some(Value::Text(path)) = n.values.get("file") else { continue };
+            let Ok(clip) = self.meshes.clip(path) else { continue };
+            let (a, b) = clip.bounds();
+            if (b - a).min_element() >= (b - a).max_element() * 0.1 {
+                (lo, hi) = (lo.min(a), hi.max(b));
+            }
+        }
+        if (lo, hi) != (low, high) {
+            let middle = (lo + hi) * 0.5;
+            self.project.camera.frame(middle.with_z(lo.z), hi - lo);
+        }
     }
 
     fn reload(&mut self, path: &str) {
