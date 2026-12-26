@@ -483,6 +483,11 @@ fn add_node(g: &mut Graph, t: NodeType, place: Pos2, wire: Option<Wire>) -> Node
     if matches!(t, NodeType::Gas | NodeType::Liquid) {
         g.set(id, "fit", crate::graph::Value::Bool(true));
     }
+    if t == NodeType::GasLook {
+        // Left at none for older projects, which should look as they did.
+        g.set(id, "contrast", crate::graph::Value::Float(0.4));
+        g.set(id, "detail", crate::graph::Value::Float(0.5));
+    }
     match wire {
         Some(Wire::From(from)) => {
             if let Some(key) = plug(g, &Wire::From(from), t) {

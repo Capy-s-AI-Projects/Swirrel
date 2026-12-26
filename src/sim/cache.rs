@@ -4,6 +4,7 @@
 //! as often. Asking for a frame that was let go gives the one just before it.
 
 use super::Simulation;
+use super::gas::DRIFT;
 use crate::gpu::{Dims, Gpu, Kernel, Volume, cells, groups};
 use std::collections::BTreeMap;
 
@@ -11,11 +12,14 @@ use std::collections::BTreeMap;
 pub struct Snapshot {
     pub field: Volume,
     pub occupancy: Volume,
+    /// How gas moves.
+    pub drift: Option<Volume>,
 }
 
 struct Packed {
     field: wgpu::Buffer,
     occupancy: Volume,
+    drift: Option<Volume>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,6 +31,14 @@ struct Shape {
 
 impl Shape {
     fn bytes(self) -> u64 {
+        self.field_bytes() + self.drift().map_or(0, |d| cells(d) * 8)
+    }
+
+    fn drift(self) -> Option<Dims> {
+        (!self.liquid).then(|| self.field.map(|n| n / DRIFT))
+    }
+
+    fn field_bytes(self) -> u64 {
         cells(self.field) * if self.liquid { 1 } else { 4 }
     }
 }
@@ -101,8 +113,10 @@ impl Cache {
         let bind = k.bind(gpu, &[(0, sim.field().res()), (1, slot.field.as_entire_binding())]);
         let mut enc = gpu.encoder();
         k.run(&mut enc.begin_compute_pass(&Default::default()), &bind, dispatch(shape));
-        let (from, to) = (&sim.occupancy().texture, &slot.occupancy.texture);
-        enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
+        copy(&mut enc, sim.occupancy(), &slot.occupancy);
+        if let (Some(from), Some(to)) = (sim.drift(), &slot.drift) {
+            copy(&mut enc, from, to);
+        }
         gpu.submit(enc);
         if self.loaded == Some(frame) {
             self.loaded = None;
@@ -119,8 +133,9 @@ impl Cache {
             }
             if (self.frames.len() as u64 + 1) * shape.bytes() <= self.limit {
                 let made = gpu.checked(|| Packed {
-                    field: gpu.storage("kept frame", shape.bytes()),
+                    field: gpu.storage("kept frame", shape.field_bytes()),
                     occupancy: gpu.volume_with("kept blocks", shape.occupancy, crate::gpu::RGBA16F, wgpu::TextureUsages::empty()),
+                    drift: shape.drift().map(|d| gpu.volume_with("kept drift", d, crate::gpu::RGBA16F, wgpu::TextureUsages::empty())),
                 });
                 match made {
                     Ok(p) => return Some(Some(p)),
@@ -163,6 +178,7 @@ impl Cache {
                 self.open = Some(Snapshot {
                     field: gpu.volume("open frame", shape.field),
                     occupancy: gpu.volume("open blocks", shape.occupancy),
+                    drift: shape.drift().map(|d| gpu.volume("open drift", d)),
                 });
             }
             let out = self.open.as_ref().unwrap();
@@ -170,8 +186,10 @@ impl Cache {
             let bind = k.bind(gpu, &[(1, p.field.as_entire_binding()), (2, out.field.res())]);
             let mut enc = gpu.encoder();
             k.run(&mut enc.begin_compute_pass(&Default::default()), &bind, dispatch(shape));
-            let from = &p.occupancy.texture;
-            enc.copy_texture_to_texture(from.as_image_copy(), out.occupancy.texture.as_image_copy(), from.size());
+            copy(&mut enc, &p.occupancy, &out.occupancy);
+            if let (Some(from), Some(to)) = (&p.drift, &out.drift) {
+                copy(&mut enc, from, to);
+            }
             gpu.submit(enc);
             self.loaded = Some(kept);
             self.held = None;
@@ -209,6 +227,10 @@ impl Cache {
     pub fn reach(&self) -> u32 {
         if self.frames.is_empty() { 0 } else { self.reach }
     }
+}
+
+fn copy(enc: &mut wgpu::CommandEncoder, from: &Volume, to: &Volume) {
+    enc.copy_texture_to_texture(from.texture.as_image_copy(), to.texture.as_image_copy(), from.texture.size());
 }
 
 fn dispatch(s: Shape) -> Dims {

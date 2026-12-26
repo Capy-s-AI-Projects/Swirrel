@@ -13,7 +13,7 @@ Swirrel also runs it as a script to open an export in a fresh Blender:
 bl_info = {
     "name": "Swirrel",
     "author": "Swirrel",
-    "version": (0, 4, 2),
+    "version": (0, 5, 0),
     "blender": (4, 0, 0),
     "location": "3D View > Sidebar > Swirrel",
     "description": "Send animated objects to Swirrel, and bring its smoke, fire and liquid back",
@@ -222,7 +222,46 @@ def _flame_colour(kelvin):
     return [c / max(raw) for c in raw]
 
 
-def gas_material(name, look):
+def _moving_noise(tree, detail, fps, voxel):
+    """What to multiply smoke and flame by for detail finer than the grid. As in Swirrel, the noise is carried
+    along with the gas, and before it is pulled out of shape a fresh one has faded in. Two take turns."""
+    carry = 0.5
+    time = _value(tree, 0, "Seconds")
+    time.driver_add("default_value").driver.expression = f"frame / {fps:g}"
+    turn = _math(tree, "DIVIDE", time, carry)
+    place = tree.nodes.new("ShaderNodeTexCoord").outputs["Object"]
+    moving = tree.nodes.new("ShaderNodeAttribute")
+    moving.attribute_name = "velocity"
+    total = weight = None
+    for i in range(2):
+        phase = _math(tree, "ADD", turn, i * 0.5)
+        age = _math(tree, "SUBTRACT", _math(tree, "FRACT", phase, 0), 0.5)
+        strength = _math(tree, "SUBTRACT", 1, _math(tree, "MULTIPLY", _math(tree, "ABSOLUTE", age, 0), 2))
+        back = tree.nodes.new("ShaderNodeVectorMath")
+        back.operation = "MULTIPLY_ADD"
+        tree.links.new(moving.outputs["Vector"], back.inputs[0])
+        tree.links.new(_math(tree, "MULTIPLY", age, -carry), back.inputs[1])
+        tree.links.new(place, back.inputs[2])
+        noise = tree.nodes.new("ShaderNodeTexNoise")
+        noise.noise_dimensions = "4D"
+        noise.inputs["Scale"].default_value = 1 / (3 * voxel)
+        noise.inputs["Detail"].default_value = 1
+        tree.links.new(back.outputs[0], noise.inputs["Vector"])
+        # A new pattern every turn.
+        tree.links.new(_math(tree, "ADD", _math(tree, "MULTIPLY", _math(tree, "FLOOR", phase, 0), 7.3), i * 3.1), noise.inputs["W"])
+        part = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", noise.outputs[0], 0.5), strength)
+        square = _math(tree, "MULTIPLY", strength, strength)
+        total = part if total is None else _math(tree, "ADD", total, part)
+        weight = square if weight is None else _math(tree, "ADD", weight, square)
+    grain = _math(tree, "MULTIPLY", _math(tree, "DIVIDE", total, _math(tree, "SQRT", weight, 0)), 3.4)
+    much = _math(tree, "MULTIPLY", _value(tree, detail, "Fine detail"), 1.6)
+    # The second part keeps the average as it was.
+    drop = _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", much, much), 0.085)
+    return _math(tree, "EXPONENT", _math(tree, "SUBTRACT", _math(tree, "MULTIPLY", much, grain), drop), 0)
+
+
+def gas_material(name, look, fps=24, voxel=None):
+    """`voxel` is needed for fine detail, and only given if the export knows how the gas moves."""
     material, tree = _new_material(name)
     out = tree.nodes.new("ShaderNodeOutputMaterial")
     volume = tree.nodes.new("ShaderNodeVolumePrincipled")
@@ -232,7 +271,16 @@ def gas_material(name, look):
     volume.inputs["Temperature Attribute"].default_value = ""
     volume.inputs["Blackbody Intensity"].default_value = 0
     thickness = _value(tree, look["density"], "Smoke thickness")
-    tree.links.new(_math(tree, "MULTIPLY", _attribute(tree, "density"), thickness), volume.inputs["Density"])
+    density, flame = _attribute(tree, "density"), _attribute(tree, "flame")
+    if look.get("detail", 0) > 0 and voxel:
+        more = _moving_noise(tree, look["detail"], fps, voxel)
+        density, flame = (_math(tree, "MULTIPLY", x, more) for x in (density, flame))
+    # The same curves as in Swirrel. Thin smoke may be all there is, so it keeps some.
+    contrast = _value(tree, look.get("contrast", 0), "Contrast")
+    thick = _math(tree, "DIVIDE", _math(tree, "ADD", _math(tree, "DIVIDE", density, 0.5), 0.4), 1.4)
+    density = _math(tree, "MULTIPLY", density, _math(tree, "POWER", thick, contrast))
+    flame = _math(tree, "MULTIPLY", flame, _math(tree, "POWER", _math(tree, "DIVIDE", flame, 0.55), contrast))
+    tree.links.new(_math(tree, "MULTIPLY", density, thickness), volume.inputs["Density"])
 
     # Glow where fuel is burning, with the same colours Swirrel shows. Heat runs 0 to 2.5.
     heat = _attribute(tree, "temperature")
@@ -245,7 +293,7 @@ def gas_material(name, look):
         stop.color = (*_flame_colour(max(t * 2.5, 0.35) * look["kelvin"]), 1)
     tree.links.new(_math(tree, "DIVIDE", heat, 2.5), ramp.inputs[0])
     tree.links.new(ramp.outputs[0], volume.inputs["Emission Color"])
-    glow = _math(tree, "MULTIPLY", _attribute(tree, "flame"), _value(tree, look["flame"], "Flame brightness"))
+    glow = _math(tree, "MULTIPLY", flame, _value(tree, look["flame"], "Flame brightness"))
     tree.links.new(_math(tree, "MULTIPLY", glow, _math(tree, "POWER", heat, 2)), volume.inputs["Emission Strength"])
     tree.links.new(volume.outputs[0], out.inputs["Volume"])
     _arrange(tree)
@@ -317,7 +365,7 @@ def import_bake(context, manifest_path, start=None):
 
     sharpen_eevee(context.scene, info["kind"] == "gas")
     if info["kind"] == "gas":
-        volume.materials.append(gas_material(info["name"], info["look"]))
+        volume.materials.append(gas_material(info["name"], info["look"], info["fps"], info["voxel"] if info.get("velocity") else None))
         volume.render.space = "WORLD"
         volume.render.step_size = 0
         return cache
@@ -792,12 +840,12 @@ def _cache_of(item):
     return None
 
 
-LOOK = ("color", "density", "anisotropy", "flame", "kelvin", "clarity", "ior")
+LOOK = ("color", "density", "anisotropy", "flame", "kelvin", "contrast", "detail", "clarity", "ior")
 
 
 def _look_of(volume, info):
     own = volume.swirrel
-    look = {**{"ior": 1.33, "clarity": 1.5}, **info["look"]}
+    look = {**{"ior": 1.33, "clarity": 1.5, "contrast": 0, "detail": 0}, **info["look"]}
     return {k: (list(getattr(own, k)) if k == "color" else getattr(own, k)) if own.ready else look[k] for k in LOOK}
 
 
@@ -825,6 +873,7 @@ def scene_fluids(depsgraph):
         fluids.append({
             "file": grids.frame_filepath, "liquid": info["kind"] == "liquid", "voxel": info["voxel"],
             "size": info.get("domain", {}).get("size"), "matrix": _rows(matrix), "look": _look_of(shown.data, info),
+            "fps": info["fps"],
         })
     return fluids
 
@@ -1800,6 +1849,8 @@ class SwirrelLook(bpy.types.PropertyGroup):
     anisotropy: bpy.props.FloatProperty(name="Anisotropy", description="Above 0, smoke glows brightest with the light behind it", min=-0.9, max=0.9, default=0.2, update=_look_changed)
     flame: bpy.props.FloatProperty(name="Flame Brightness", min=0, soft_max=20, default=3, update=_look_changed)
     kelvin: bpy.props.FloatProperty(name="Flame Temperature", description="Low is red, high is white and blue", min=500, soft_max=6000, max=12000, default=1500, update=_look_changed)
+    contrast: bpy.props.FloatProperty(name="Contrast", description="Brighter cores, darker gaps and crisper edges", min=0, max=2, default=0, update=_look_changed)
+    detail: bpy.props.FloatProperty(name="Fine Detail", description="Adds wisps finer than the simulation", min=0, max=1, default=0, update=_look_changed)
     clarity: bpy.props.FloatProperty(name="Clarity", description="How far you can see into the liquid", min=0.01, soft_max=10, default=1.5, subtype="DISTANCE", update=_look_changed)
     ior: bpy.props.FloatProperty(name="IOR", description="How strongly the liquid bends light. Water is 1.33", min=1, max=3, default=1.33, update=_look_changed)
 
@@ -1880,7 +1931,7 @@ class SWIRREL_PT_look(bpy.types.Panel):
         if manifest_of(volume)["kind"] == "liquid":
             names = ("clarity", "ior")
         else:
-            names = ("density", "anisotropy", "flame", "kelvin")
+            names = ("density", "anisotropy", "flame", "kelvin", "contrast", "detail")
         for name in names:
             column.prop(look, name)
 

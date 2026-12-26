@@ -14,6 +14,7 @@
 @group(0) @binding(14) var<storage, read_write> stats: array<atomic<u32>, 4>;
 
 const TILE: u32 = 8u;
+const DRIFT: u32 = 4u;
 const EMPTY: f32 = 1e-3;
 // Tiles are dilated by one, so nothing may cross more than a tile per step.
 const MAX_CELLS_PER_STEP: f32 = 12.0;
@@ -303,4 +304,20 @@ fn dilate(@builtin(global_invocation_id) id: vec3<u32>) {
         m = max(m, max(t.x, t.y));
     }
     textureStore(out, id, vec4(textureLoad(occ_in, id, 0).xyz, m));
+}
+
+// How the visible gas moves on average, one value per 4 x 4 x 4 cells. The renderer carries detail finer
+// than the grid along with it.
+@compute @workgroup_size(4, 4, 4)
+fn drift(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (any(id >= S.dims / DRIFT)) { return; }
+    var sum = vec4(0.0);
+    for (var k = 0u; k < DRIFT * DRIFT * DRIFT; k++) {
+        let c = id * DRIFT + vec3(k % DRIFT, k / DRIFT % DRIFT, k / (DRIFT * DRIFT));
+        let s = textureLoad(scal_in, c, 0);
+        let v = textureLoad(vel_in, c, 0).xyz + vec3(textureLoad(vel_in, c + vec3(1u, 0u, 0u), 0).x,
+            textureLoad(vel_in, c + vec3(0u, 1u, 0u), 0).y, textureLoad(vel_in, c + vec3(0u, 0u, 1u), 0).z);
+        sum += vec4(v * 0.5, 1.0) * (s.x + s.w + 0.01);
+    }
+    textureStore(out, id, vec4(sum.xyz / sum.w, 0.0));
 }

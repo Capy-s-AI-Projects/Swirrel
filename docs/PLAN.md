@@ -37,6 +37,13 @@ when they are under the surface. The renderer follows light through up to five s
 **Speed.** Four scalars packed per texture, empty-tile skipping in advection and rendering,
 warm-started pressure, CFL-driven substeps, reduced-resolution lighting.
 
+**Detail finer than the grid.** The renderer multiplies smoke and flame by noise that moves with the gas. It
+needs only the velocity of each 4 x 4 x 4 block, which is kept with every frame. The noise is carried from
+where it would have been up to a quarter of a second ago, and a fresh one fades in before it is pulled out
+of shape. So nothing builds up, and any frame can be drawn alone. **Contrast** is a curve on the density of
+smoke and flame, not on the picture. The Blender engine uses the same shader. For Cycles and EEVEE, the
+material does the same with nodes.
+
 ## Nodes
 
 `Shape -> Emitter / Collider -> Solver <- Forces`, then `Solver -> Look -> Output`.

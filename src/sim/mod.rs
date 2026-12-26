@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// Textures and samplers every solver and the renderer share.
 pub struct Shared {
     pub noise: Volume,
+    pub grain: Volume,
     pub wrap: wgpu::Sampler,
     pub clamped: wgpu::Sampler,
     pub meshes: Volume,
@@ -31,8 +32,7 @@ pub fn sampler(gpu: &Gpu, mode: wgpu::AddressMode) -> wgpu::Sampler {
 
 impl Shared {
     pub fn new(gpu: &Gpu) -> Self {
-        let n = NOISE as u32;
-        let noise = gpu.volume_with("noise", [n; 3], RGBA16F, wgpu::TextureUsages::empty());
+        let noise = gpu.volume_with("noise", [NOISE as u32; 3], RGBA16F, wgpu::TextureUsages::empty());
         upload(gpu, &noise, &curl_noise(), 0);
         let f = FIELD as u32;
         let meshes = gpu.volume_with(
@@ -43,6 +43,7 @@ impl Shared {
         );
         Self {
             noise,
+            grain: grain(gpu),
             wrap: sampler(gpu, wgpu::AddressMode::Repeat),
             clamped: sampler(gpu, wgpu::AddressMode::ClampToEdge),
             meshes,
@@ -179,8 +180,9 @@ impl Runner {
             }
             self.step += 1;
         }
-        if let Simulation::Liquid(l) = &self.sim {
-            l.build_surface(gpu);
+        match &self.sim {
+            Simulation::Gas(g) => g.build_drift(gpu),
+            Simulation::Liquid(l) => l.build_surface(gpu),
         }
         self.frame += 1;
         self.read_stats(gpu, exact)
@@ -250,6 +252,14 @@ impl Simulation {
         }
     }
 
+    /// How gas moves, for the renderer.
+    pub fn drift(&self) -> Option<&Volume> {
+        match self {
+            Self::Gas(g) => Some(g.drift()),
+            Self::Liquid(_) => None,
+        }
+    }
+
     pub fn occupancy(&self) -> &Volume {
         match self {
             Self::Gas(g) => g.occupancy(),
@@ -280,40 +290,54 @@ pub fn upload(gpu: &Gpu, v: &Volume, data: &[[f32; 4]], z: usize) {
 const NOISE: usize = 64;
 const LATTICE: usize = 8;
 
-/// Tiling curl noise (divergence-free, unit RMS) with a plain noise channel in w.
-fn curl_noise() -> Vec<[f32; 4]> {
-    let mut seed = 0x5317_1e1du32;
+/// Tiling noise in two sizes, with which the renderer adds detail finer than the grid.
+pub fn grain(gpu: &Gpu) -> Volume {
+    let v = gpu.volume_with("grain", [NOISE as u32; 3], RGBA16F, wgpu::TextureUsages::empty());
+    let (large, small) = (smooth_noise(16, 0x1d87_2b41), smooth_noise(32, 0x6a09_e667));
+    let both: Vec<[f32; 4]> = large.iter().zip(&small).map(|(a, b)| [a[0] + 0.6 * b[0], 0.0, 0.0, 0.0]).collect();
+    let sd = (both.iter().map(|v| v[0] * v[0]).sum::<f32>() / both.len() as f32).sqrt();
+    upload(gpu, &v, &both.iter().map(|v| [v[0] / sd * 0.41, 0.0, 0.0, 0.0]).collect::<Vec<_>>(), 0);
+    v
+}
+
+/// Four channels of smooth random bumps, `lattice` to a side, that tile.
+fn smooth_noise(lattice: usize, mut seed: u32) -> Vec<[f32; 4]> {
     let mut rand = || {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
         seed as f32 / u32::MAX as f32 * 2.0 - 1.0
     };
-    let lattice: Vec<[f32; 4]> = (0..LATTICE.pow(3)).map(|_| std::array::from_fn(|_| rand())).collect();
+    let points: Vec<[f32; 4]> = (0..lattice.pow(3)).map(|_| std::array::from_fn(|_| rand())).collect();
     // Cubic B-spline: smooth enough that its curl is smooth too.
     let spline = |t: f32| {
         let u = 1.0 - t;
         [u * u * u, 3.0 * t * t * t - 6.0 * t * t + 4.0, 3.0 * u * u * u - 6.0 * u * u + 4.0, t * t * t]
             .map(|w| w / 6.0)
     };
-    let step = NOISE / LATTICE;
-    let index = |i: usize| (i % NOISE, i / NOISE % NOISE, i / NOISE / NOISE);
-    let potential: Vec<[f32; 4]> = (0..NOISE.pow(3))
+    let step = NOISE / lattice;
+    (0..NOISE.pow(3))
         .into_par_iter()
         .map(|i| {
-            let (x, y, z) = index(i);
+            let (x, y, z) = (i % NOISE, i / NOISE % NOISE, i / NOISE / NOISE);
             let w = [x, y, z].map(|c| spline((c % step) as f32 / step as f32));
             let mut out = [0.0; 4];
             for k in 0..64 {
                 let (a, b, c) = (k % 4, k / 4 % 4, k / 16);
-                let l = |v: usize, o: usize| (v / step + o + LATTICE - 1) % LATTICE;
-                let g = lattice[l(x, a) + LATTICE * (l(y, b) + LATTICE * l(z, c))];
+                let l = |v: usize, o: usize| (v / step + o + lattice - 1) % lattice;
+                let g = points[l(x, a) + lattice * (l(y, b) + lattice * l(z, c))];
                 let f = w[0][a] * w[1][b] * w[2][c];
                 (0..4).for_each(|j| out[j] += f * g[j]);
             }
             out
         })
-        .collect();
+        .collect()
+}
+
+/// Tiling curl noise (divergence-free, unit RMS) with a plain noise channel in w.
+fn curl_noise() -> Vec<[f32; 4]> {
+    let index = |i: usize| (i % NOISE, i / NOISE % NOISE, i / NOISE / NOISE);
+    let potential = smooth_noise(LATTICE, 0x5317_1e1d);
     let at = |x: usize, y: usize, z: usize| potential[x % NOISE + NOISE * (y % NOISE + NOISE * (z % NOISE))];
     let mut out: Vec<[f32; 4]> = (0..NOISE.pow(3))
         .into_par_iter()

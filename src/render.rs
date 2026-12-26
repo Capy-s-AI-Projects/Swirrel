@@ -87,6 +87,10 @@ struct View {
     size: [u32; 2],
     frame: u32,
     ior: f32,
+    contrast: f32,
+    detail: f32,
+    time: f32,
+    pad: f32,
 }
 
 pub struct Renderer {
@@ -168,6 +172,7 @@ impl Renderer {
     /// Draws a kept frame in place of the simulation's current one.
     pub fn draw_frame(&mut self, gpu: &Gpu, shared: &Shared, sim: &Simulation, kept: Option<&Snapshot>, camera: &Camera, look: &Look) {
         let (field, occupancy) = kept.map_or((sim.field(), sim.occupancy()), |s| (&s.field, &s.occupancy));
+        let drift = kept.map_or(sim.drift(), |s| s.drift.as_ref());
         let size = self.size();
         self.frame = self.frame.wrapping_add(1);
         let view = View {
@@ -192,6 +197,10 @@ impl Renderer {
             size,
             frame: self.frame,
             ior: look.ior,
+            contrast: look.contrast,
+            detail: look.detail,
+            time: look.time,
+            pad: 0.0,
         };
         gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
 
@@ -214,7 +223,8 @@ impl Renderer {
             let tiles = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
             let g = [4; 3];
             match sim {
-                Simulation::Gas(_) => {
+                Simulation::Gas(gas) => {
+                    let drift = drift.unwrap_or(gas.drift());
                     let b = self.light.bind(gpu, &[
                         sim_u(), clamped(), mesh(), view(), field_in(), occ(), (10, l.light.res()),
                     ]);
@@ -225,7 +235,7 @@ impl Renderer {
                     self.glow.run(&mut p, &b, groups(l.glow.dims, g));
                     let b = self.gas_image.bind(gpu, &[
                         sim_u(), clamped(), mesh(), view(), field_in(), occ(), (8, l.light.res()), (9, l.glow.res()),
-                        image(),
+                        image(), (19, shared.grain.res()), (2, wgpu::BindingResource::Sampler(&shared.wrap)), (18, drift.res()),
                     ]);
                     self.gas_image.run(&mut p, &b, tiles);
                 }

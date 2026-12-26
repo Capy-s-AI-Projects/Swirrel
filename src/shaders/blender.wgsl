@@ -28,6 +28,7 @@ struct View {
     color: vec3<f32>, density: f32,
     anisotropy: f32, flame: f32, kelvin: f32, clarity: f32,
     corner: vec2<u32>, frame: u32, ior: f32,
+    contrast: f32, detail: f32, time: f32, pad1: f32,
     camera: Camera,
     probe: Camera,
     lamps: array<Lamp, 7>,

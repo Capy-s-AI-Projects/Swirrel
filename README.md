@@ -50,8 +50,12 @@ number turns it into a socket, so Time, Wave, Noise and Math nodes can animate i
 
 You can also drop an `.obj` onto the window to use it as a shape.
 
-**Resolution** on the solver node is the main trade between speed and detail. **Fit domain to shapes**
+**Resolution** on the solver node is the main trade between speed and detail. **Fit to shapes**
 sizes its box around everything connected to it, including where it moves.
+
+**Better fire without a finer grid:** on the **Gas Look**, **Contrast** gives fire brighter cores and darker gaps,
+and **Fine detail** adds small wisps that travel with the gas. Both cost far less than more Resolution, and
+exports bring them along to Blender.
 
 ## Animate
 

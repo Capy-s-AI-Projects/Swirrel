@@ -11,6 +11,10 @@
 @group(0) @binding(8) var light_in: texture_3d<f32>;
 @group(0) @binding(9) var glow_in: texture_3d<f32>;
 @group(0) @binding(10) var out: texture_storage_3d<rgba16float, write>;
+// How gas moves, on a coarser grid.
+@group(0) @binding(18) var drift: texture_3d<f32>;
+// Tiling noise in two sizes, for detail.
+@group(0) @binding(19) var grain_tex: texture_3d<f32>;
 
 const PI: f32 = 3.14159265;
 const EMPTY: f32 = 1e-3;
@@ -19,6 +23,37 @@ const TILE: f32 = 8.0;
 fn extent() -> vec3<f32> { return vec3<f32>(S.dims) * S.h; }
 fn unit(x: vec3<f32>) -> vec3<f32> { return (x - S.origin) / extent(); }
 fn sample_field(x: vec3<f32>) -> vec4<f32> { return textureSampleLevel(field, clamped, unit(x), 0.0); }
+
+// Density, temperature and flame as shown. Contrast makes what is thick thicker and what is thin thinner,
+// around values typical for smoke and fire.
+fn vivid(s: vec4<f32>) -> vec4<f32> {
+    if (V.contrast <= 0.0) { return s; }
+    // Thin smoke may be all there is, so it keeps some.
+    let smoke = s.x * pow((max(s.x, 0.0) / PLAIN_SMOKE + 0.4) / 1.4, V.contrast);
+    return vec4(smoke, s.y, s.z, s.w * pow(max(s.w, 0.0) / PLAIN_FLAME, V.contrast));
+}
+const DETAIL: f32 = 1.6;
+const PLAIN_SMOKE: f32 = 0.5;
+const PLAIN_FLAME: f32 = 0.55;
+fn sample_gas(x: vec3<f32>) -> vec4<f32> { return vivid(sample_field(x)); }
+
+// Noise finer than the grid that travels with the gas. It is carried from where it would have been a
+// moment ago, and before it is pulled out of shape a fresh one has faded in. Two take turns, and
+// different places swap at different times. Nothing is remembered, so any frame can be drawn on its own.
+const CARRY: f32 = 0.5;
+fn grain(x: vec3<f32>) -> f32 {
+    let v = textureSampleLevel(drift, clamped, unit(x), 0.0).xyz;
+    // Its largest bumps are three cells across, sixteen to a tile.
+    let q = x / (48.0 * S.h);
+    let turn = V.time / CARRY + 0.3 * (sin(q.x * 11.0 + q.z * 7.0) + sin(q.y * 9.0 - q.z * 5.0));
+    let back = v * CARRY / (48.0 * S.h);
+    let age = fract(vec2(turn, turn + 0.5)) - 0.5;
+    let weight = 1.0 - 2.0 * abs(age);
+    let fresh = vec3(0.37, 0.61, 0.83);
+    let a = textureSampleLevel(grain_tex, wrap, q - back * age.x + fresh * floor(turn), 0.0).x;
+    let b = textureSampleLevel(grain_tex, wrap, q - back * age.y + fresh * (floor(turn + 0.5) + 0.5), 0.0).x;
+    return dot(vec2(a, b), weight) / length(weight);
+}
 
 // Entry and exit distances for the domain box.
 fn domain_span(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
@@ -46,7 +81,7 @@ fn march_shadow(x0: vec3<f32>, dir: vec3<f32>, reach: f32, steps: i32) -> f32 {
     var tau = 0.0;
     for (var i = 0; i < steps * 2; i++) {
         if (t > span.y || tau > 8.0) { break; }
-        tau += sample_field(x0 + dir * t).x * step;
+        tau += sample_gas(x0 + dir * t).x * step;
         t += step;
         step *= 1.12;
     }
@@ -61,7 +96,7 @@ fn embers(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum = vec3(0.0);
     for (var k = 0; k < 64; k++) {
         let o = (vec3(f32(k % 4), f32((k / 4) % 4), f32(k / 16)) + 0.5) / 4.0;
-        let s = textureSampleLevel(field, clamped, (vec3<f32>(id) + o) / vec3<f32>(n), 0.0);
+        let s = vivid(textureSampleLevel(field, clamped, (vec3<f32>(id) + o) / vec3<f32>(n), 0.0));
         sum += s.w * flame_color(s.y);
     }
     textureStore(out, id, vec4(sum / 64.0, 1.0));
@@ -120,15 +155,23 @@ fn gas_ray(ro: vec3<f32>, rd: vec3<f32>, stop: f32, start: f32) -> Through {
     var seen = 1.0;
     var c = vec3(0.0);
     if (end > span.x) {
-        let step = S.h * 0.9;
+        let step = S.h * select(0.9, 0.6, V.detail > 0.0);
         var t = span.x + start * step;
         for (var i = 0; i < 1024; i++) {
             if (t >= end || seen < 0.005) { break; }
             let x = ro + rd * t;
             let gap = skip_empty(x, rd);
             if (gap > 0.0) { t += gap; continue; }
-            let s = sample_field(x);
+            var s = sample_field(x);
             if (max(s.x, s.w) > EMPTY) {
+                // Where a step adds next to nothing, detail would not show.
+                if (V.detail > 0.0 && (s.x * V.density + s.w * V.flame) * step * seen > 5e-4) {
+                    // The second part keeps the average as it was.
+                    let d = V.detail * DETAIL;
+                    let more = exp(d * grain(x) - 0.085 * d * d);
+                    s = vec4(s.x * more, s.y, s.z, s.w * more);
+                }
+                s = vivid(s);
                 let sigma = s.x * V.density;
                 let scatter = V.color * (scattered(x, rd) + glow_at(x) / (4.0 * PI));
                 let a = 1.0 - exp(-sigma * step);

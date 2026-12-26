@@ -54,9 +54,15 @@ pub struct FluidSpec {
     /// Size of the domain. Older exports do not say.
     #[serde(default)]
     size: Option<Vec3>,
+    #[serde(default = "usual_fps")]
+    fps: f32,
     /// From the fluid's own space to the world, row by row.
     matrix: [[f64; 4]; 4],
     look: Look,
+}
+
+fn usual_fps() -> f32 {
+    24.0
 }
 
 impl FluidSpec {
@@ -74,6 +80,21 @@ struct Look {
     kelvin: f32,
     clarity: f32,
     ior: f32,
+    #[serde(default)]
+    contrast: f32,
+    #[serde(default)]
+    detail: f32,
+}
+
+impl Look {
+    /// Density and flame as shown. Must match `vivid` in `render.wgsl`.
+    fn vivid(&self, density: f32, flame: f32) -> (f32, f32) {
+        if self.contrast <= 0.0 {
+            return (density, flame);
+        }
+        let up = |x: f32| x.max(0.0).powf(self.contrast);
+        (density * up((density.max(0.0) / 0.5 + 0.4) / 1.4), flame * up(flame / 0.55))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -283,9 +304,9 @@ mod tests {
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = std::env::temp_dir().join(format!("swirrel-ball-{}-{count}.vdb", std::process::id()));
         vdb::write(&file, &grids).unwrap();
-        let look = Look { color: Vec3::splat(0.8), density: 9.0, anisotropy: 0.2, flame: 3.0, kelvin: 1500.0, clarity: 1.0, ior: 1.33 };
+        let look = Look { color: Vec3::splat(0.8), density: 9.0, anisotropy: 0.2, flame: 3.0, kelvin: 1500.0, clarity: 1.0, ior: 1.33, contrast: 0.0, detail: 0.0 };
         let m = matrix.transpose().to_cols_array_2d();
-        let f = Fluid::open(gpu, FluidSpec { file: file.clone(), liquid, voxel: voxel as f32, size: Some(Vec3::ONE), matrix: m, look }).unwrap();
+        let f = Fluid::open(gpu, FluidSpec { file: file.clone(), liquid, voxel: voxel as f32, size: Some(Vec3::ONE), fps: 24.0, matrix: m, look }).unwrap();
         std::fs::remove_file(file).unwrap();
         f
     }

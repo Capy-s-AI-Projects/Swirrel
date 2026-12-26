@@ -24,6 +24,8 @@ Building it yourself with `cargo run --release` avoids this entirely.
       Break. The target is 30.
 - [ ] **Sharpness.** The picture may soften while playing if the GPU falls behind. It should be crisp
       when paused.
+- [ ] **Contrast and Fine detail.** On Campfire, select Gas Look and drag both from 0 to full while it plays.
+      The fire should get crisper, its wisps should rise with it instead of flickering, and it should stay smooth.
 - [ ] **Trackpad.** Two fingers orbit, Shift + two fingers pan, pinch zooms. In the graph, two fingers
       move and pinch zooms. Do the directions feel right?
 - [ ] **Mouse.** Drag orbits, the wheel zooms at a comfortable speed.

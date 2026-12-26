@@ -10,6 +10,7 @@ struct View {
     color: vec3<f32>, density: f32,
     anisotropy: f32, flame: f32, kelvin: f32, clarity: f32,
     size: vec2<u32>, frame: u32, ior: f32,
+    contrast: f32, detail: f32, time: f32, pad: f32,
 }
 
 @group(0) @binding(5) var<uniform> V: View;

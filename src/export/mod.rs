@@ -174,7 +174,7 @@ impl Bake {
             "domain": { "origin": self.first.domain.origin().to_array(), "size": self.first.domain.extent().to_array() },
             "look": {
                 "color": l.color, "density": l.density, "anisotropy": l.anisotropy, "flame": l.flame,
-                "kelvin": l.kelvin, "clarity": l.clarity, "ior": l.ior,
+                "kelvin": l.kelvin, "clarity": l.clarity, "ior": l.ior, "contrast": l.contrast, "detail": l.detail,
                 "sun": l.sun, "sun_direction": l.sun_dir, "ambient": l.ambient, "background": l.background,
                 "exposure": l.exposure, "ground": l.ground,
             },

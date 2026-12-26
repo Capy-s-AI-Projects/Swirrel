@@ -179,6 +179,12 @@ pub struct Look {
     /// Liquid: how far light travels before being tinted, in metres.
     pub clarity: f32,
     pub ior: f32,
+    /// Gas: thicker where it is thick and thinner where it is thin.
+    pub contrast: f32,
+    /// Gas: strength of the noise that adds detail finer than the grid.
+    pub detail: f32,
+    /// Seconds into the run, which moves that noise.
+    pub time: f32,
     pub sun_dir: Vec3,
     pub sun: f32,
     pub ambient: f32,
@@ -197,6 +203,9 @@ impl Default for Look {
             kelvin: 1500.0,
             clarity: 1.5,
             ior: 1.33,
+            contrast: 0.0,
+            detail: 0.0,
+            time: 0.0,
             sun_dir: Vec3::new(0.5, -0.45, 0.75),
             sun: 3.0,
             ambient: 0.6,

@@ -10,6 +10,7 @@ pub struct Gas {
     vel: [Volume; 2],
     scal: [Volume; 2],
     occ: [Volume; 2],
+    drift: Volume,
     stats: wgpu::Buffer,
     mg: Multigrid,
     k: Kernels,
@@ -35,6 +36,7 @@ struct Kernels {
     fix_scalars: Kernel,
     tiles: Kernel,
     dilate: Kernel,
+    drift: Kernel,
 }
 
 struct Binds {
@@ -48,9 +50,13 @@ struct Binds {
     fix_scalars: wgpu::BindGroup,
     tiles: wgpu::BindGroup,
     dilate: wgpu::BindGroup,
+    drift: wgpu::BindGroup,
 }
 
 const G: Dims = [4; 3];
+
+/// Cells along each side of a block whose movement the renderer sees as one.
+pub const DRIFT: u32 = 4;
 
 impl Gas {
     pub fn new(gpu: &Gpu, shared: &Shared, scene: &Scene) -> Self {
@@ -72,6 +78,7 @@ impl Gas {
             fix_scalars: k("fix_scalars"),
             tiles: k("tiles"),
             dilate: k("dilate"),
+            drift: k("drift"),
         };
         let uniform = gpu.uniform("sim", &SimUniform::new(scene, 1.0 / 60.0, 0.0));
         let vel = [gpu.volume("vel a", faces), gpu.volume("vel b", faces)];
@@ -79,6 +86,7 @@ impl Gas {
         let tmp = gpu.volume("tmp", faces);
         let solid = gpu.volume("solid", dims);
         let occ = [gpu.volume("occ raw", tiles), gpu.volume("occ", tiles)];
+        let drift = gpu.volume("drift", dims.map(|n| n / DRIFT));
         let stats = gpu.storage("stats", 16);
         let mg = Multigrid::new(gpu, dims, scene.domain.open_walls);
 
@@ -118,14 +126,15 @@ impl Gas {
                     (5, vb.res()), (6, sb.res()), (10, occ[0].res()), (14, stats.as_entire_binding()),
                 ]),
                 dilate: k.dilate.bind(gpu, &[u(), (9, occ[0].res()), (10, occ[1].res())]),
+                drift: k.drift.bind(gpu, &[u(), (5, vb.res()), (6, sb.res()), (10, drift.res())]),
             }
         });
         let solids_bind = k.solids.bind(gpu, &[u(), clamped(), mesh(), (10, solid.res()), cell()]);
-        let clears = [&vel[0], &vel[1], &scal[0], &scal[1], &occ[0], &occ[1]]
+        let clears = [&vel[0], &vel[1], &scal[0], &scal[1], &occ[0], &occ[1], &drift]
             .map(|v| (k.clear.bind(gpu, &[(10, v.res())]), v.dims))
             .into();
         Self {
-            dims, uniform, vel, scal, occ, stats, mg, k, binds, solids_bind, clears,
+            dims, uniform, vel, scal, occ, drift, stats, mg, k, binds, solids_bind, clears,
             now: 0, had_solids: None, fresh: true,
         }
     }
@@ -198,6 +207,18 @@ impl Gas {
         self.had_solids = Some(has_solids);
         self.fresh = false;
         self.now = 1 - self.now;
+    }
+
+    /// Works out how the finished frame moves, for the renderer.
+    pub fn build_drift(&self, gpu: &Gpu) {
+        let mut enc = gpu.encoder();
+        // The last step's bindings are the ones that lead to the current state.
+        self.k.drift.run(&mut enc.begin_compute_pass(&Default::default()), &self.binds[1 - self.now].drift, groups(self.drift.dims, G));
+        gpu.submit(enc);
+    }
+
+    pub fn drift(&self) -> &Volume {
+        &self.drift
     }
 
     /// Density, temperature, fuel, flame per cell.

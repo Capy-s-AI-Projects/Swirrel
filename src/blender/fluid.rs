@@ -5,7 +5,7 @@ use crate::export::vdb;
 use crate::gpu::{Dims, Gpu, Volume};
 use crate::render::Lighting;
 use crate::scene::SimUniform;
-use crate::sim::{liquid::DETAIL, upload};
+use crate::sim::{gas::DRIFT, liquid::DETAIL, upload};
 use anyhow::{Context, Result, bail};
 use glam::Vec3;
 use rayon::prelude::*;
@@ -20,6 +20,8 @@ pub struct Fluid {
     pub uniform: wgpu::Buffer,
     pub field: Volume,
     pub occupancy: Volume,
+    /// How gas moves, or nothing if the export left it out.
+    pub drift: Option<Volume>,
     /// The same field for the CPU. Gas: density, temperature, nothing, flame. Liquid: fill, last.
     pub values: Vec<[f32; 4]>,
     /// The light in it, and more of it for the other lamps, until something but the camera changes.
@@ -40,8 +42,8 @@ impl Fluid {
         let what = || format!("could not read {}", spec.file.display());
         let changed = changed(&spec);
         let bytes = std::fs::read(&spec.file).with_context(what)?;
-        let names: &[&str] = if spec.liquid { &["surface"] } else { &["density", "temperature", "flame"] };
-        let grids = vdb::read(&bytes, names).with_context(what)?;
+        let names: &[&str] = if spec.liquid { &["surface"] } else { &["density", "temperature", "flame", "velocity"] };
+        let (velocity, grids): (Vec<_>, Vec<_>) = vdb::read(&bytes, names).with_context(what)?.into_iter().partition(|g| g.name == "velocity");
         let first = grids.first().with_context(|| format!("{} holds no fluid", spec.file.display()))?;
         // Liquid is stored finer than it was solved, with one empty cell added all around.
         let (detail, ring) = if spec.liquid { (DETAIL, 1) } else { (1, 0) };
@@ -77,12 +79,35 @@ impl Fluid {
         let tiles = dims.map(|n| n / 8);
         let occupancy = gpu.volume("blocks", tiles);
         upload(gpu, &occupancy, &busy(&values, fine, tiles), 0);
+        let drift = velocity.first().map(|g| {
+            let slow = dims.map(|n| n / DRIFT);
+            // Each block here is 2 x 2 x 2 of the export's. Those without gas are zero and do not count.
+            let mut sums = vec![[0.0f32; 4]; slow.iter().map(|n| *n as usize).product()];
+            g.each(|at, v| {
+                let c = at.map(|n| n as u32 * 2 / DRIFT);
+                if (0..3).all(|a| c[a] < slow[a]) {
+                    let s = &mut sums[(c[0] + slow[0] * (c[1] + slow[1] * c[2])) as usize];
+                    *s = [s[0] + v[0], s[1] + v[1], s[2] + v[2], s[3] + 1.0];
+                }
+            });
+            let mean: Vec<_> = sums.iter().map(|s| [s[0], s[1], s[2], 0.0].map(|x| x / s[3].max(1.0))).collect();
+            let drift = gpu.volume("fluid drift", slow);
+            upload(gpu, &drift, &mean, 0);
+            drift
+        });
         let uniform = gpu.uniform("grid", &SimUniform::grid(dims, origin, spec.voxel));
-        Ok(Self { spec, changed, dims, origin, uniform, field, occupancy, values, lit: None })
+        Ok(Self { spec, changed, dims, origin, uniform, field, occupancy, drift, values, lit: None })
     }
 
     pub fn size(&self) -> Vec3 {
         Vec3::from(self.dims.map(|n| n as f32)) * self.spec.voxel
+    }
+
+    /// Seconds into the run, going by the number at the end of the file's name.
+    pub fn time(&self) -> f32 {
+        let name = self.spec.file.file_stem().unwrap_or_default().to_string_lossy();
+        let number = name.rsplit(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<f32>().ok());
+        (number.unwrap_or(1.0) - 1.0) / self.spec.fps
     }
 
     /// The field at a place in the fluid's own space, and nothing outside the domain.

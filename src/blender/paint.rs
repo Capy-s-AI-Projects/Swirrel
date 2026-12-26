@@ -4,7 +4,7 @@ use super::fluid::Fluid;
 use super::images::{Image, NOTHING};
 use super::light::MAX_LAMPS;
 use super::{Eye, Lamp, LampKind, Lens};
-use crate::gpu::{Gpu, Kernel, groups};
+use crate::gpu::{Gpu, Kernel, Volume, groups};
 use crate::render::Lighting;
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -64,6 +64,10 @@ struct View {
     corner: [u32; 2],
     frame: u32,
     ior: f32,
+    contrast: f32,
+    detail: f32,
+    time: f32,
+    pad1: f32,
     camera: GpuCamera,
     probe: GpuCamera,
     lamps: [GpuLamp; MAX_LAMPS],
@@ -87,6 +91,8 @@ pub struct Painter {
     liquid_image: Kernel,
     view: wgpu::Buffer,
     clamped: wgpu::Sampler,
+    wrap: wgpu::Sampler,
+    grain: Volume,
 }
 
 struct Flat {
@@ -184,6 +190,8 @@ impl Painter {
             liquid_image: k("liquid_image"),
             view: gpu.uniform("view", &View::zeroed()),
             clamped: crate::sim::sampler(gpu, wgpu::AddressMode::ClampToEdge),
+            wrap: crate::sim::sampler(gpu, wgpu::AddressMode::Repeat),
+            grain: crate::sim::grain(gpu),
         }
     }
 
@@ -263,6 +271,10 @@ impl Painter {
             clarity: look.clarity,
             frame: scene.frame,
             ior: look.ior,
+            contrast: look.contrast,
+            // Without knowing how the gas moves, the noise would stand still.
+            detail: if f.drift.is_some() { look.detail } else { 0.0 },
+            time: f.time(),
             camera: camera(c, &to_world, 0.0, 0),
             ..View::zeroed()
         };
@@ -342,6 +354,7 @@ impl Painter {
             let k = &self.gas_image;
             (k, k.bind(gpu, &[
                 grid(), clamped(), eye(), field(), busy(), (8, l.light.res()), (9, l.glow.res()), a, b, c, (16, more.res()),
+                (19, self.grain.res()), (2, wgpu::BindingResource::Sampler(&self.wrap)), (18, f.drift.as_ref().unwrap_or(&f.occupancy).res()),
             ]))
         };
         for y in (0..size[1]).step_by(TILE as usize) {

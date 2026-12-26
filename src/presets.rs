@@ -102,7 +102,7 @@ fn campfire(b: &mut Build) {
     let fire = node!(b, 1, Emitter, fuel: 1.1, temperature: 1.0, noise: 0.85, noise_scale: 0.09);
     let air = node!(b, 1, Turbulence, strength: 2.5, scale: 0.22, speed: 1.5);
     let gas = node!(b, 2, Gas, size: [1.3, 1.3, 1.95], buoyancy: 6.0, soot: 0.12, burn_rate: 2.6, heat: 0.9, vorticity: 0.6);
-    let look = node!(b, 3, GasLook, density: 9.0, flame: 5.0, kelvin: 1450.0, color: [0.55, 0.55, 0.57]);
+    let look = node!(b, 3, GasLook, density: 9.0, flame: 5.0, kelvin: 1450.0, contrast: 0.6, detail: 0.7, color: [0.55, 0.55, 0.57]);
     let out = node!(b, 4, Output, sun: 1.2, ambient: 0.35, background: [0.012, 0.012, 0.014]);
     b.link(shape, fire, "shape");
     b.link(fire, gas, "sources");
@@ -115,7 +115,7 @@ fn explosion(b: &mut Build) {
     let blast = node!(b, 1, Emitter, fuel: 5.0, temperature: 2.0, rate: 60.0, noise: 0.8, noise_scale: 0.16, length: 0.12);
     let air = node!(b, 1, Turbulence, strength: 2.5, scale: 0.4, speed: 1.0);
     let gas = node!(b, 2, Gas, size: [4.0, 4.0, 4.0], buoyancy: 5.0, weight: 0.15, soot: 0.8, burn_rate: 3.5, heat: 0.7, expansion: 1.0, vorticity: 0.3, cooling: 0.5, dissipation: 0.45, drag: 1.0);
-    let look = node!(b, 3, GasLook, density: 9.0, flame: 6.0, kelvin: 1350.0, color: [0.4, 0.37, 0.35]);
+    let look = node!(b, 3, GasLook, density: 9.0, flame: 6.0, kelvin: 1350.0, contrast: 0.6, detail: 0.7, color: [0.4, 0.37, 0.35]);
     let out = node!(b, 4, Output, sun: 5.0, ambient: 0.7);
     b.link(shape, blast, "shape");
     b.link(blast, gas, "sources");
@@ -128,7 +128,7 @@ fn smoke(b: &mut Build) {
     let ball = node!(b, 0, Sphere, pos: [0.05, 0.0, 0.95], radius: 0.24);
     let src = node!(b, 1, Emitter, fuel: 0.0, temperature: 1.0, density: 1.2, noise: 0.5, velocity: [0.0, 0.0, 0.6]);
     let gas = node!(b, 2, Gas, size: [1.6, 1.6, 2.4], buoyancy: 3.5, weight: 0.0, cooling: 0.3, dissipation: 0.1, vorticity: 0.5);
-    let look = node!(b, 3, GasLook, density: 22.0, color: [0.86, 0.86, 0.88], anisotropy: 0.3);
+    let look = node!(b, 3, GasLook, density: 22.0, contrast: 0.3, detail: 0.6, color: [0.86, 0.86, 0.88], anisotropy: 0.3);
     let out = node!(b, 4, Output, sun: 7.0, ambient: 0.8);
     b.link(shape, src, "shape");
     b.link(src, gas, "sources");
@@ -142,7 +142,7 @@ fn flamethrower(b: &mut Build) {
     let jet = node!(b, 1, Emitter, fuel: 5.0, temperature: 2.0, rate: 80.0, velocity: [7.0, 0.0, 0.8], noise: 0.35, noise_scale: 0.05);
     let air = node!(b, 1, Turbulence, strength: 4.0, scale: 0.3, speed: 2.0);
     let gas = node!(b, 2, Gas, size: [3.2, 1.6, 1.8], resolution: 144.0, buoyancy: 4.0, soot: 0.12, burn_rate: 1.6, heat: 1.0, expansion: 0.6, vorticity: 0.6);
-    let look = node!(b, 3, GasLook, density: 6.0, flame: 6.0, kelvin: 1500.0, color: [0.4, 0.38, 0.36]);
+    let look = node!(b, 3, GasLook, density: 6.0, flame: 6.0, kelvin: 1500.0, contrast: 0.6, detail: 0.7, color: [0.4, 0.38, 0.36]);
     let out = node!(b, 4, Output, sun: 1.5, ambient: 0.35);
     b.link(shape, jet, "shape");
     b.drive(aim, jet, "velocity.y");
@@ -157,7 +157,7 @@ fn tornado(b: &mut Build) {
     let spin = node!(b, 1, Vortex, pos: [0.0, 0.0, 0.8], strength: 4.0, radius: 0.45);
     let pull = node!(b, 1, Attractor, pos: [0.0, 0.0, 1.9], strength: 7.0, radius: 1.5);
     let gas = node!(b, 2, Gas, size: [1.5, 1.5, 3.0], resolution: 144.0, buoyancy: 7.0, soot: 0.08, burn_rate: 1.6, heat: 1.0, vorticity: 0.3, drag: 0.5);
-    let look = node!(b, 3, GasLook, density: 6.0, flame: 5.0, kelvin: 1450.0, color: [0.5, 0.48, 0.46]);
+    let look = node!(b, 3, GasLook, density: 6.0, flame: 5.0, kelvin: 1450.0, contrast: 0.6, detail: 0.7, color: [0.5, 0.48, 0.46]);
     let out = node!(b, 4, Output, sun: 1.2, ambient: 0.35);
     b.link(shape, fire, "shape");
     b.link(fire, gas, "sources");

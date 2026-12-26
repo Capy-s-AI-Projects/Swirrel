@@ -314,6 +314,8 @@ impl NodeType {
                     float("anisotropy", "Forward glow", 0.2, -0.9, 0.9, "", "Brightens smoke when lit from behind"),
                     float("flame", "Flame", 3.0, 0.0, 200.0, "", "Brightness of fire"),
                     float("kelvin", "Flame heat", 1500.0, 800.0, 12000.0, "K", "Low is red, high is blue-white"),
+                    float("contrast", "Contrast", 0.0, 0.0, 2.0, "", "Brighter cores, darker gaps and crisper edges"),
+                    float("detail", "Fine detail", 0.0, 0.0, 1.0, "", "Adds wisps finer than the grid, much faster than a higher Resolution"),
                 ],
             },
             Self::LiquidLook => Spec {
@@ -1123,6 +1125,9 @@ impl Eval<'_> {
             kelvin: l("kelvin", d.kelvin),
             clarity: l("clarity", d.clarity) * k,
             ior: l("ior", d.ior),
+            contrast: l("contrast", d.contrast),
+            detail: l("detail", d.detail),
+            time: self.time,
             sun_dir: Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()),
             sun: o("sun"),
             ambient: o("ambient"),

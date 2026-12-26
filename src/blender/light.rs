@@ -96,7 +96,7 @@ fn escaping(f: &Fluid, side: usize) -> ([usize; 3], Vec<f32>) {
         let through = |way: &Vec3| {
             let (mut x, mut smoke) = (from + *way * step * 0.5, 0.0);
             while x.cmpge(low).all() && x.cmple(high).all() {
-                smoke += f.at(x)[0] * step;
+                smoke += f.spec.look.vivid(f.at(x)[0], 0.0).0 * step;
                 x += *way * step;
             }
             (-smoke * f.spec.look.density).exp()
@@ -139,7 +139,7 @@ pub fn fire(f: &Fluid) -> Vec<Fire> {
                         heat += w * v[1];
                         flame += w * v[3];
                     }
-                    light += flame_colour(heat, f.spec.look.kelvin) * flame / 8.0;
+                    light += flame_colour(heat, f.spec.look.kelvin) * f.spec.look.vivid(0.0, flame).1 / 8.0;
                 }
                 light *= left[c[0] / side + blocks[0] * (c[1] / side + blocks[1] * (c[2] / side))];
                 let x = f.origin + (Vec3::from(c.map(|c| c as f32)) + 1.0) * f.spec.voxel;
@@ -220,7 +220,7 @@ pub fn sheets(f: &Fluid, toward: DVec3, path: &Path) -> Result<Option<Sheets>> {
                 for k in 0..steps {
                     let x = base + toward * (w1 - (s * steps + k) as f64 * step - 0.5 * step);
                     let v = f.at(back.transform_point3(x).as_vec3());
-                    let there = if f.spec.liquid { ((v[3] - 0.3) / 0.4).clamp(0.0, 1.0) } else { v[0] };
+                    let there = if f.spec.liquid { ((v[3] - 0.3) / 0.4).clamp(0.0, 1.0) } else { look.vivid(v[0], 0.0).0 };
                     depth += there * local;
                 }
                 let now = left(depth);
